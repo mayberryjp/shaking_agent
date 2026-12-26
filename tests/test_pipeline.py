@@ -11,7 +11,13 @@ import pytest
 import requests
 from PIL import Image
 
-from shaking_poster.__main__ import make_handler, post_text, process_job, process_reply
+from shaking_poster.__main__ import (
+    make_handler,
+    post_text,
+    process_job,
+    process_reply,
+    reply_text,
+)
 from shaking_poster.report import report_signature, validate_report, verify_snapshot
 from shaking_poster.store import Store
 from shaking_poster.x_api import XClient
@@ -334,7 +340,12 @@ def test_link_reply_targets_parent_and_survives_restart(tmp_path, report, snapsh
             return "parent"
 
         def reply(self, text, post_id):
-            assert text == "https://yure.fyi/20261226164428"
+            assert "JAPAN EARTHQUAKE" in text
+            assert "Timestamp: 2026-12-26 16:44 JST" in text
+            assert "Affected prefectures: Niigata 1" in text
+            assert "Magnitude 2.3" in text
+            assert "Max JMA intensity 1" in text
+            assert "Earthquake Visualization: https://yure.fyi/20261226164428" in text
             assert post_id == "parent"
             return "reply"
 
@@ -391,9 +402,28 @@ def test_main_post_does_not_leak_a_link_from_location(snapshot):
 
 def test_post_describes_map_and_notes_approximate_intensities(snapshot):
     text = post_text(snapshot["event"], {"Niigata": 1, "Tokyo": 5})
+    assert text.startswith("JAPAN EARTHQUAKE")
+    assert "Timestamp: 2026-12-26 16:44 JST" in text
+    assert "Affected prefectures: Niigata 1, Tokyo 5" in text
+    assert "Magnitude 2.3" in text
     assert "Animated shaking map." in text
     assert "JMA 5/6 levels are approximate." in text
     assert "approximate" not in post_text(snapshot["event"], {"Niigata": 1})
+
+
+def test_reply_text_restates_event_details_and_visualization_link(snapshot):
+    text = reply_text(
+        snapshot["event"],
+        {"Niigata": 1, "Tokyo": 5},
+        "https://yure.fyi/20261226164428",
+    )
+    assert "JAPAN EARTHQUAKE" in text
+    assert "Timestamp: 2026-12-26 16:44 JST" in text
+    assert "Affected prefectures: Niigata 1, Tokyo 5" in text
+    assert "Magnitude 2.3" in text
+    assert "Max JMA intensity 5" in text
+    assert "JMA 5/6 levels are approximate." in text
+    assert "Earthquake Visualization: https://yure.fyi/20261226164428" in text
 
 
 def test_gif_rejects_frame_size_changes():

@@ -40,6 +40,11 @@ class Store:
                     error TEXT
                 );
             """)
+            reply_columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(replies)").fetchall()
+            }
+            if "text" not in reply_columns:
+                db.execute("ALTER TABLE replies ADD COLUMN text TEXT")
 
     def recover(self) -> None:
         with self.connect() as db:
@@ -150,7 +155,13 @@ class Store:
                 (state, error, time.time() + delay, post_id, job_id),
             )
 
-    def mark_posting(self, job: dict[str, Any], signature: str, reply_url: str) -> bool:
+    def mark_posting(
+        self,
+        job: dict[str, Any],
+        signature: str,
+        reply_url: str,
+        reply_text: str | None = None,
+    ) -> bool:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             newer = db.execute(
@@ -164,10 +175,10 @@ class Store:
                 (signature, job["id"]),
             )
             db.execute(
-                "INSERT INTO replies(job_id,url,state) VALUES(?,?,'waiting') "
-                "ON CONFLICT(job_id) DO UPDATE SET url=excluded.url, state='waiting', "
-                "post_id=NULL, reply_id=NULL, error=NULL",
-                (job["id"], reply_url),
+                "INSERT INTO replies(job_id,url,text,state) VALUES(?, ?, ?, 'waiting') "
+                "ON CONFLICT(job_id) DO UPDATE SET url=excluded.url, text=excluded.text, "
+                "state='waiting', post_id=NULL, reply_id=NULL, error=NULL",
+                (job["id"], reply_url, reply_text),
             )
             return True
 

@@ -6,6 +6,7 @@ import re
 import sqlite3
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -35,23 +36,75 @@ def snapshot_signature(event: dict[str, Any], observed: dict[str, int]) -> str:
     )
 
 
+def earthquake_timestamp(event: dict[str, Any]) -> str:
+    occurred = event.get("occurred_at")
+    if not isinstance(occurred, str):
+        return "timestamp unknown"
+    try:
+        date = datetime.fromisoformat(occurred.replace("Z", "+00:00"))
+        if date.tzinfo is None:
+            return "timestamp unknown"
+        jst = date.astimezone(timezone(timedelta(hours=9)))
+        return jst.strftime("%Y-%m-%d %H:%M JST")
+    except ValueError:
+        return "timestamp unknown"
+
+
+def prefecture_summary(observed: dict[str, int]) -> str:
+    if not observed:
+        return "none reported"
+    entries = []
+    for prefecture in sorted(observed):
+        intensity = observed[prefecture]
+        entries.append(f"{prefecture} {LABELS.get(intensity, 'unknown')}")
+    return ", ".join(entries)
+
+
+def earthquake_details(event: dict[str, Any], observed: dict[str, int]) -> tuple[str, str, str]:
+    magnitude = event.get("magnitude")
+    magnitude_text = str(magnitude) if magnitude is not None else "unknown"
+    maximum = LABELS.get(max(observed.values(), default=0), "unknown")
+    return magnitude_text, maximum, prefecture_summary(observed)
+
+
 def post_text(event: dict[str, Any], observed: dict[str, int]) -> str:
     location = " ".join(
         str(event.get("location") or event.get("location_ja") or "Unknown location").split()
     )[:65]
     if re.search(r"https?://|www\.|\b[\w-]+(?:\.[\w-]+)+\b", location, re.IGNORECASE):
         location = "Unknown location"
-    magnitude = event.get("magnitude")
-    maximum = LABELS.get(max(observed.values(), default=0), "unknown")
+    magnitude, maximum, prefectures = earthquake_details(event, observed)
+    timestamp = earthquake_timestamp(event)
     note = (
         " JMA 5/6 levels are approximate."
         if any(intensity in (5, 7) for intensity in observed.values())
         else ""
     )
     return (
-        f"Earthquake: {location}\nMagnitude {magnitude if magnitude is not None else 'unknown'} "
-        f"| Max JMA intensity {maximum}\n"
+        f"JAPAN EARTHQUAKE\n"
+        f"{location}\n"
+        f"Timestamp: {timestamp}\n"
+        f"Magnitude {magnitude} | Max JMA intensity {maximum}\n"
+        f"Affected prefectures: {prefectures}\n"
         f"Animated shaking map.{note}"
+    )
+
+
+def reply_text(event: dict[str, Any], observed: dict[str, int], deeplink: str) -> str:
+    magnitude, maximum, prefectures = earthquake_details(event, observed)
+    timestamp = earthquake_timestamp(event)
+    note = (
+        "\nJMA 5/6 levels are approximate."
+        if any(intensity in (5, 7) for intensity in observed.values())
+        else ""
+    )
+    return (
+        f"JAPAN EARTHQUAKE\n"
+        f"Timestamp: {timestamp}\n"
+        f"Affected prefectures: {prefectures}\n"
+        f"Magnitude {magnitude}\n"
+        f"Max JMA intensity {maximum}{note}\n"
+        f"Earthquake Visualization: {deeplink}"
     )
 
 
@@ -101,7 +154,13 @@ def process_job(
             (time.monotonic() - upload_started) * 1000,
         )
         stage = "prepare_post"
-        if not store.mark_posting(job, signature, event_url(base, job["eid"])):
+        deeplink = event_url(base, job["eid"])
+        if not store.mark_posting(
+            job,
+            signature,
+            deeplink,
+            reply_text(event, observed, deeplink),
+        ):
             log.info(
                 "job_superseded event_id=%s job_id=%s stage=media_upload", job["eid"], job["id"]
             )
@@ -140,7 +199,8 @@ def process_job(
 def process_reply(store: Store, reply: dict[str, Any], client: XClient) -> None:
     log.info("reply_started event_id=%s job_id=%s", reply["eid"], reply["job_id"])
     try:
-        reply_id = client.reply(reply["url"], reply["post_id"])
+        text = reply.get("text") or reply["url"]
+        reply_id = client.reply(text, reply["post_id"])
         store.finish_reply(reply["job_id"], reply_id)
         safe_reply_id = reply_id if re.fullmatch(r"[0-9]{1,32}", reply_id) else "unavailable"
         log.info(
