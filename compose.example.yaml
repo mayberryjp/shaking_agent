@@ -1,0 +1,21 @@
+services:
+  shaking-poster:
+    build: .
+    restart: unless-stopped
+    environment:
+      YURE_URL: "https://yure.fyi"
+      POST_ENABLED: "false"
+      X_CLIENT_ID: ""
+      X_CLIENT_SECRET: ""
+      X_ACCESS_TOKEN: ""
+      X_REFRESH_TOKEN: ""
+      PORT: "8081"
+      DATA_DIR: "/data"
+      LOG_LEVEL: "INFO"
+    ports:
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - shaking-poster-data:/data
+
+volumes:
+  shaking-poster-data:

@@ -1,0 +1,91 @@
+# Shaking poster
+
+A Dockerized HTTP receiver for [earthquake_mqtt_fetcher](https://github.com/mayberryjp/earthquake_mqtt_fetcher). It captures the selected [Yure](https://yure.fyi) map as an animated GIF, includes a summary and all observed prefecture intensities in the image, and can post it to X. The original post has no link; a separate reply contains the Yure event URL. No AI or LLM is needed.
+
+The reply is a second API write. [X's published pricing](https://docs.x.com/x-api/getting-started/pricing) lists separate rates for creating posts with and without URLs; it does not explicitly clarify this reply combination. Do not assume a reply reduces costs: check your Developer Console and set a spending limit.
+
+**Prerequisite:** Yure's event URLs are live, but the capture markers described in [YURE_INTEGRATION_SPEC.md](YURE_INTEGRATION_SPEC.md) must still be deployed. Until then, jobs remain queued and retry; they are not posted.
+
+## Setup
+
+1. Copy `compose.example.yaml` to `compose.local.yaml` and edit its `environment` section. The local file is gitignored and excluded from the build context; keep it private and never commit credentials. Escape any literal `$` in a Compose value as `$$`. The default is `POST_ENABLED: "false"`: GIFs are saved to the persistent data volume, not posted. For actual posts, set it to `"true"` and supply OAuth 2.0 credentials as described below. API access and charges depend on your X plan. If you change `PORT` or `DATA_DIR`, also update the container port mapping or volume mount to match.
+2. Run `docker compose -f compose.local.yaml up --build -d`. Inspect with `docker compose -f compose.local.yaml logs -f`.
+3. Add the poster endpoint to the sender's comma-separated `RECEIVER_URLS`. If the sender runs on the same host with appropriate network access, use `http://HOST:8081/earthquakes`; for containers on the same Docker network use `http://shaking-poster:8081/earthquakes` and attach both services to that network. Compose publishes the port **only to host loopback** by default. Change networking deliberately if the sender is remote.
+4. Send a test report and inspect the GIF in the named volume, for example `docker compose -f compose.local.yaml exec shaking-poster ls -l /data`. To copy it locally, use `docker compose -f compose.local.yaml cp shaking-poster:/data/EVENT-JOB.gif ./preview.gif`.
+5. Once the preview and X credentials are verified, set `POST_ENABLED: "true"` in `compose.local.yaml` and recreate the service with `docker compose -f compose.local.yaml up -d`. Previewed jobs are not automatically posted; requeue a particular job as described below, or wait for a new update.
+
+The default `compose.yaml` also runs without an env file and accepts the same settings from the shell or a Compose `.env` file. Use the private local copy above to put values directly in Compose.
+
+### X OAuth 2.0
+
+Obtain **user-context** tokens through [X's Authorization Code Flow with PKCE](https://docs.x.com/fundamentals/authentication/oauth-2-0/authorization-code), authorizing the account that will post. An app-only bearer token cannot post or upload this media. The included one-time helper requests `tweet.read`, `tweet.write`, `users.read`, `media`, and `offline.access`. X also accepts the deprecated `media.write` alias on existing tokens.
+
+Set these values in your private Compose file:
+
+| Variable | Value |
+| --- | --- |
+| `X_CLIENT_ID` | OAuth 2.0 Client ID, not an OAuth 1.0a API key |
+| `X_CLIENT_SECRET` | Client secret for a confidential Web App / Automated App / bot; leave empty only for a registered public client |
+| `X_ACCESS_TOKEN` | Initial OAuth 2.0 **user** access token; leave empty when using the helper |
+| `X_REFRESH_TOKEN` | Initial refresh token issued with `offline.access`; leave empty when using the helper |
+
+#### One-time authorization in Docker
+
+1. Register this exact callback URL in your X app: `http://127.0.0.1:8787/callback`.
+2. Put your Client ID and Client Secret in `compose.local.yaml`. Leave the access and refresh tokens empty and `POST_ENABLED: "false"`. Do not put secrets in chat, command-line arguments, or the tracked example file.
+3. With Docker running, build the image and run the helper:
+
+```sh
+docker compose -f compose.local.yaml build
+docker compose -f compose.local.yaml run --rm -p 127.0.0.1:8787:8787 shaking-poster python -m shaking_poster.authorize --listen-host 0.0.0.0 --no-browser
+```
+
+4. Open the printed URL in a browser **on the Docker host**, sign in to the intended posting account, and approve access. The helper exchanges the code immediately, saves the user tokens in the shared data volume, and exits. No posts are created and tokens are not printed.
+5. Once your GIF preview works, set `POST_ENABLED: "true"` and run `docker compose -f compose.local.yaml up -d`. The poster reads the saved tokens; you do not need to copy them into Compose.
+
+If Docker runs on a remote server, forward its loopback callback port to your computer before opening the URL (for example, `ssh -L 8787:127.0.0.1:8787 YOUR_SERVER`). Never publish the callback port to the public Internet.
+
+For a registered public client, leave `X_CLIENT_SECRET` empty and add `--public-client` to the helper command. The helper times out after 10 minutes; rerun it if authorization fails. To replace existing tokens, stop the receiver first and add `--replace`.
+
+For **direct Python use instead of Docker**, run `python -m shaking_poster.authorize` from the project directory after installing `requirements.txt`. It prompts for the Client ID and hidden Client Secret, opens a browser, and saves `data/x_tokens.json` (or the directory selected by `DATA_DIR`). Set the same `X_CLIENT_ID` and `X_CLIENT_SECRET` in the receiver's environment. This local file is not automatically copied into a Docker volume.
+
+When tokens are supplied through Compose, the app refreshes them before its first X request to establish their expiration time. Helper-created tokens already have an expiration time. The app then refreshes before expiry and retries authentication once on an explicit HTTP 401, never automatically replaying requests after a timeout.
+
+Rotated access and refresh tokens are saved atomically in `DATA_DIR/x_tokens.json` (`/data/x_tokens.json` in Docker), with owner-only file permissions on Linux. That file takes precedence over the initial Compose tokens on restart. Keep the volume private, preserve it across deployments, and do not run multiple instances against the same volume. Volume backups now contain credentials and must be secured.
+
+If refreshing fails or is interrupted, the app stops using those tokens rather than repeatedly submitting a possibly consumed refresh token. Stop the service and rerun the authorization helper with `--replace`, then recreate the service. Do the same when changing the posting account or client, updating the Client ID and Secret as needed. If supplying external tokens instead, update your private Compose file and remove only `/data/x_tokens.json` before restarting. Resolve any uncertain posts/replies separately before retrying them.
+
+The HTTP endpoint accepts the sender's `POST /earthquakes` JSON report, and responds successfully only after persisting it. It has **no authentication**: keep it on a trusted private network, never expose it publicly, and apply firewall rules. Run only one app instance per data volume. Back up the volume; it contains the durable queue and posting history.
+
+## Updates and recovery
+
+Every materially changed report queues work. Duplicate deliveries are ignored; pending updates for the same event are coalesced, and identical Yure snapshots are not posted again. The GIF and text use the same Yure snapshot; all prefectures appear in the GIF. Source data discards the lower/upper suffix for JMA 5 and 6, so these are labeled only `5` and `6`. This is not an early-warning or safety service.
+
+Yure can lag the sender. A mismatch, a missing event page, media-upload failure, or rendering failure is logged and retried every minute. A later report may supersede a pending one, so this is not an archive of every revision.
+
+X post creation cannot be made exactly-once: a network timeout or crash may happen after X accepted the post. Such a job becomes `uncertain`, and further posts for that event are blocked. Check the X account before deciding. Job IDs and errors appear in logs; inspect states with `docker compose -f compose.local.yaml exec shaking-poster python -c "import sqlite3; print(*sqlite3.connect('/data/jobs.sqlite3').execute('select id,eid,state,error,post_id from jobs order by id'), sep='\\n')"`.
+
+After confirming a post exists, record its X post ID:
+
+```sh
+docker compose -f compose.local.yaml exec shaking-poster python -m shaking_poster --resolve JOB_ID --posted POST_ID
+```
+
+Only if you confirmed it was **not** posted, or to explicitly requeue a preview after enabling posts:
+
+```sh
+docker compose -f compose.local.yaml exec shaking-poster python -m shaking_poster --resolve JOB_ID --retry
+```
+
+Link replies are queued separately and survive restarts. A reply is sent only after the parent post ID is recorded. If reply creation is interrupted or fails, its state becomes `uncertain` rather than risking a duplicate; the parent post is never retried just to send its reply. Inspect replies with `docker compose -f compose.local.yaml exec shaking-poster python -c "import sqlite3; print(*sqlite3.connect('/data/jobs.sqlite3').execute('select job_id,state,post_id,reply_id,error from replies order by job_id'), sep='\\n')"`.
+
+After checking the parent thread on X, either record the existing reply ID or explicitly retry the reply:
+
+```sh
+docker compose -f compose.local.yaml exec shaking-poster python -m shaking_poster --resolve-reply JOB_ID --posted REPLY_ID
+docker compose -f compose.local.yaml exec shaking-poster python -m shaking_poster --resolve-reply JOB_ID --retry
+```
+
+Choose **one** command, not both. When a previously uncertain parent is marked posted, its link reply is queued automatically. Posts from before this feature are not retroactively replied to. Pending replies are not sent while `POST_ENABLED=false`.
+
+Jobs and previews have no automatic retention limit; monitor disk usage. GIF upload uses X API v2 chunked `tweet_gif` upload and waits for processing before creating the post. Credentials are never written to the job queue; refreshed tokens are stored separately in the private data volume.

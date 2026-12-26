@@ -1,0 +1,497 @@
+import copy
+import io
+import json
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+import requests
+from PIL import Image
+
+from shaking_poster.__main__ import make_handler, process_job, process_reply, post_text
+from shaking_poster.report import report_signature, validate_report, verify_snapshot
+from shaking_poster.store import Store
+from shaking_poster.x_api import XClient
+
+
+@pytest.fixture
+def report():
+    return {
+        "items": [{
+            "jma_eid": "20261226164428", "prefecture_name": "Niigata", "prefecture_code": "15",
+            "prefecture_maxi": 1, "max_intensity": 1, "jma_mag": "2.3",
+            "jma_at": "2026-12-26T16:44:00+09:00", "mqtt_uuid": "first",
+        }],
+        "latitude": 37.8, "longitude": 139.3,
+    }
+
+
+@pytest.fixture
+def snapshot():
+    return {
+        "demo": False, "intensity_ambiguous": True,
+        "event": {
+            "id": "20261226164428", "occurred_at": "2026-12-26T16:44:00+09:00",
+            "location": "Kaetsu, Niigata Prefecture", "location_ja": "",
+            "latitude": 37.8, "longitude": 139.3, "depth_km": None, "magnitude": 2.3,
+            "max_intensity": 1, "observations": [{"prefecture": "新潟県", "intensity": 1}],
+        },
+    }
+
+
+def state(store, job_id):
+    with store.connect() as db:
+        return dict(db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+
+
+def test_validate_and_snapshot_reject_wrong_event_or_stale_data(report, snapshot):
+    eid = validate_report(report)
+    assert verify_snapshot(snapshot, report, eid)[1] == {"Niigata": 1}
+    for update in ({"demo": True}, {"intensity_ambiguous": False}):
+        with pytest.raises(ValueError):
+            verify_snapshot({**snapshot, **update}, report, eid)
+    for key, value in (("id", "20261226164429"), ("magnitude", 4.0),
+                       ("observations", [{"prefecture": "新潟県", "intensity": 2}])):
+        wrong = copy.deepcopy(snapshot)
+        wrong["event"][key] = value
+        with pytest.raises(ValueError):
+            verify_snapshot(wrong, report, eid)
+    invalid = copy.deepcopy(report)
+    invalid["items"][0]["prefecture_name"] = []
+    with pytest.raises(ValueError):
+        validate_report(invalid)
+
+
+def test_ambiguous_intensity_uses_receiver_rank(report, snapshot):
+    report["items"][0]["prefecture_maxi"] = 6
+    snapshot["event"]["observations"][0]["intensity"] = 7
+    assert verify_snapshot(snapshot, report, report["items"][0]["jma_eid"])[1] == {"Niigata": 7}
+    report["items"][0]["prefecture_maxi"] = 0
+    snapshot["event"]["observations"] = []
+    assert verify_snapshot(snapshot, report, report["items"][0]["jma_eid"])[1] == {}
+
+
+def test_queue_dedup_coalescing_and_crash_recovery(tmp_path, report):
+    store = Store(tmp_path / "jobs.db")
+    assert store.enqueue(report)
+    retry = copy.deepcopy(report)
+    retry["items"][0]["mqtt_uuid"] = "different"
+    assert report_signature(retry) == report_signature(report)
+    assert not store.enqueue(retry)
+    job = store.claim()
+    retry["items"][0]["prefecture_maxi"] = 2
+    assert store.enqueue(retry)
+    assert store.superseded(job)
+    next_job = store.claim()
+    assert store.mark_posting(next_job, "snapshot-hash", "https://yure.fyi/20261226164428")
+    store.recover()
+    assert state(store, next_job["id"])["state"] == "uncertain"
+    retry["items"][0]["prefecture_maxi"] = 3
+    assert store.enqueue(retry)
+    assert store.claim() is None
+    store.resolve(next_job["id"], "12345")
+    assert store.is_published(next_job["eid"], "snapshot-hash")
+    reply = store.claim_reply()
+    assert reply["post_id"] == "12345"
+    assert store.claim()["id"] > next_job["id"]
+
+
+def test_http_accepts_sender_and_rejects_bad_requests(tmp_path, report):
+    store = Store(tmp_path / "jobs.db")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(store))
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/earthquakes"
+        assert requests.post(url, json=report, timeout=5).status_code == 200
+        assert requests.post(url, json=report, timeout=5).json()["message"] == "Duplicate report"
+        assert requests.post(url, json={"items": []}, timeout=5).status_code == 400
+        assert requests.post(url, data="{}", timeout=5).status_code == 400
+        assert store.claim()["eid"] == "20261226164428"
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def test_uncertain_post_is_not_retried_and_can_be_resolved(tmp_path, report, snapshot, monkeypatch):
+    from shaking_poster import render
+    store = Store(tmp_path / "jobs.db")
+    store.enqueue(report)
+    job = store.claim()
+    monkeypatch.setattr(render, "render", lambda *args: (b"GIF", snapshot["event"], {"Niigata": 1}))
+
+    class Client:
+        def upload(self, gif):
+            return "media"
+
+        def post(self, text, media):
+            raise TimeoutError("response lost")
+
+    process_job(store, job, "https://yure.fyi", tmp_path, Client())
+    assert state(store, job["id"])["state"] == "uncertain"
+    assert store.claim() is None
+    store.resolve(job["id"])
+    assert store.claim()["id"] == job["id"]
+
+
+def test_preview_does_not_count_as_post(tmp_path, report, snapshot, monkeypatch):
+    from shaking_poster import render
+    store = Store(tmp_path / "jobs.db")
+    store.enqueue(report)
+    job = store.claim()
+    monkeypatch.setattr(render, "render", lambda *args: (b"GIF", snapshot["event"], {"Niigata": 1}))
+    process_job(store, job, "https://yure.fyi", tmp_path, None)
+    assert state(store, job["id"])["state"] == "previewed"
+    assert (tmp_path / f"{job['eid']}-{job['id']}.gif").read_bytes() == b"GIF"
+    with store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM published").fetchone()[0] == 0
+    store.resolve(job["id"])
+    assert store.claim()["id"] == job["id"]
+
+
+def test_success_and_unchanged_snapshot_do_not_repost(tmp_path, report, snapshot, monkeypatch):
+    from shaking_poster import render
+    store = Store(tmp_path / "jobs.db")
+    store.enqueue(report)
+    monkeypatch.setattr(render, "render", lambda *args: (b"GIF", snapshot["event"], {"Niigata": 1}))
+
+    class Client:
+        def __init__(self):
+            self.posts = 0
+            self.texts = []
+
+        def upload(self, gif):
+            return "media"
+
+        def post(self, text, media):
+            self.posts += 1
+            self.texts.append(text)
+            return "posted"
+
+    client = Client()
+    job = store.claim()
+    process_job(store, job, "https://yure.fyi", tmp_path, client)
+    assert state(store, job["id"])["state"] == "done"
+    assert "https://" not in client.texts[0]
+    report["items"][0]["jma_en_anm"] = "New sender metadata"
+    store.enqueue(report)
+    job = store.claim()
+    process_job(store, job, "https://yure.fyi", tmp_path, client)
+    assert state(store, job["id"])["state"] == "duplicate"
+    assert client.posts == 1
+
+
+def test_link_reply_targets_parent_and_survives_restart(tmp_path, report, snapshot, monkeypatch):
+    from shaking_poster import render
+    store = Store(tmp_path / "jobs.db")
+    store.enqueue(report)
+    monkeypatch.setattr(render, "render", lambda *args: (b"GIF", snapshot["event"], {"Niigata": 1}))
+
+    class Client:
+        def upload(self, gif):
+            return "media"
+
+        def post(self, text, media):
+            assert "https://" not in text
+            return "parent"
+
+        def reply(self, text, post_id):
+            assert text == "https://yure.fyi/20261226164428"
+            assert post_id == "parent"
+            return "reply"
+
+    client = Client()
+    job = store.claim()
+    process_job(store, job, "https://yure.fyi", tmp_path, client)
+    store = Store(tmp_path / "jobs.db")
+    store.recover()
+    reply = store.claim_reply()
+    process_reply(store, reply, client)
+    with store.connect() as db:
+        row = db.execute("SELECT state, post_id, reply_id FROM replies WHERE job_id=?", (job["id"],)).fetchone()
+    assert tuple(row) == ("done", "parent", "reply")
+    assert store.claim_reply() is None
+
+
+def test_uncertain_reply_recovery_does_not_repeat_main_post(tmp_path, report):
+    store = Store(tmp_path / "jobs.db")
+    store.enqueue(report)
+    job = store.claim()
+    store.mark_posting(job, "snapshot", "https://yure.fyi/20261226164428")
+    store.complete(job, "snapshot", "parent")
+    reply = store.claim_reply()
+
+    class Client:
+        def reply(self, text, post_id):
+            raise TimeoutError("response lost")
+
+    process_reply(store, reply, Client())
+    assert store.claim_reply() is None
+    assert state(store, job["id"])["state"] == "done"
+    store.resolve_reply(job["id"])
+    assert store.claim_reply()["post_id"] == "parent"
+    store.recover()
+    assert store.claim_reply() is None
+    store.resolve_reply(job["id"], "reply")
+    with store.connect() as db:
+        result = db.execute("SELECT state, reply_id FROM replies WHERE job_id=?", (job["id"],)).fetchone()
+    assert tuple(result) == ("done", "reply")
+
+
+def test_main_post_does_not_leak_a_link_from_location(snapshot):
+    snapshot["event"]["location"] = "Example https://example.com/place"
+    assert "example.com" not in post_text(snapshot["event"], {"Niigata": 1})
+
+
+def test_existing_database_does_not_retroactively_reply(tmp_path, report):
+    path = tmp_path / "jobs.db"
+    store = Store(path)
+    store.enqueue(report)
+    job = store.claim()
+    store.mark_posting(job, "snapshot", "https://yure.fyi/20261226164428")
+    store.complete(job, "snapshot", "parent")
+    with store.connect() as db:
+        db.execute("DROP TABLE replies")
+    upgraded = Store(path)
+    assert upgraded.claim_reply() is None
+    assert state(upgraded, job["id"])["state"] == "done"
+
+
+def test_x_chunked_upload_and_processing(tmp_path, monkeypatch):
+    client = XClient("client", "secret", "token", "refresh", tmp_path / "x_tokens.json")
+    calls = []
+
+    def request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        if path.endswith("initialize"):
+            return {"data": {"id": "10"}}
+        if path.endswith("finalize"):
+            return {"data": {"processing_info": {"state": "pending", "check_after_secs": 1}}}
+        if method == "GET":
+            return {"data": {"processing_info": {"state": "succeeded"}}}
+        if path == "/2/tweets":
+            return {"data": {"id": "99"}}
+        return {}
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr("shaking_poster.x_api.time.sleep", lambda _: None)
+    assert client.upload(b"gif") == "10"
+    assert client.post("hello", "10") == "99"
+    assert client.reply("https://yure.fyi/20261226164428", "99") == "99"
+    assert [call[1] for call in calls] == [
+        "/2/media/upload/initialize", "/2/media/upload/10/append",
+        "/2/media/upload/10/finalize", "/2/media/upload", "/2/tweets", "/2/tweets",
+    ]
+    assert calls[0][2]["json"]["media_category"] == "tweet_gif"
+    assert calls[-2][2]["json"]["media"]["media_ids"] == ["10"]
+    assert calls[-1][2]["json"] == {
+        "text": "https://yure.fyi/20261226164428",
+        "reply": {"in_reply_to_tweet_id": "99"},
+    }
+
+
+def test_invalid_x_post_id_is_not_treated_as_success(tmp_path, monkeypatch):
+    client = XClient("client", "secret", "token", "refresh", tmp_path / "x_tokens.json")
+    monkeypatch.setattr(client, "_request", lambda *args, **kwargs: {"data": {"id": None}})
+    with pytest.raises(ValueError):
+        client.post("text", "media")
+    with pytest.raises(ValueError):
+        client.reply("https://yure.fyi/20261226164428", "parent")
+
+
+def x_response(status, body):
+    response = requests.Response()
+    response.status_code = status
+    response._content = json.dumps(body).encode("utf-8")
+    response.url = "https://api.x.com/2/oauth2/token"
+    return response
+
+
+@pytest.mark.parametrize("secret", ["client-secret", ""])
+def test_oauth_refresh_persists_rotation_and_uses_bearer(tmp_path, monkeypatch, secret):
+    path = tmp_path / "x_tokens.json"
+    client = XClient("client", secret, "initial-access", "initial-refresh", path)
+    calls = []
+    monkeypatch.setattr("shaking_poster.x_api.time.time", lambda: 1000)
+
+    def refresh(url, **kwargs):
+        calls.append(kwargs)
+        assert url == "https://api.x.com/2/oauth2/token"
+        assert kwargs["data"]["grant_type"] == "refresh_token"
+        assert kwargs["data"]["refresh_token"] == "initial-refresh"
+        if secret:
+            assert kwargs["auth"] == ("client", secret)
+            assert "client_id" not in kwargs["data"]
+        else:
+            assert kwargs["auth"] is None
+            assert kwargs["data"]["client_id"] == "client"
+        return x_response(200, {
+            "access_token": "rotated-access", "refresh_token": "rotated-refresh",
+            "token_type": "bearer", "expires_in": 7200,
+            "scope": "tweet.read tweet.write users.read media offline.access",
+        })
+
+    def request(method, url, **kwargs):
+        assert kwargs["headers"]["Authorization"] == "Bearer rotated-access"
+        return x_response(201, {"data": {"id": "post"}})
+
+    monkeypatch.setattr(client.session, "post", refresh)
+    monkeypatch.setattr(client.session, "request", request)
+    assert client.post("text", "media") == "post"
+    assert client.reply("https://yure.fyi/20261226164428", "post") == "post"
+    assert len(calls) == 1
+    restored = XClient("client", secret, "stale-access", "stale-refresh", path)
+    assert restored.tokens["refresh_token"] == "rotated-refresh"
+    assert restored.tokens["expires_at"] == 8200
+    assert restored.tokens["refresh_pending"] is False
+    from_file_only = XClient("client", secret, "", "", path)
+    assert from_file_only.tokens["access_token"] == "rotated-access"
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_oauth_explicit_401_refreshes_once_without_repeating_other_errors(tmp_path, monkeypatch):
+    client = XClient("client", "", "access", "refresh", tmp_path / "x_tokens.json")
+    client.tokens["expires_at"] = 10000
+    monkeypatch.setattr("shaking_poster.x_api.time.time", lambda: 1000)
+    refreshes = []
+    requests_made = []
+
+    def refresh():
+        refreshes.append(True)
+        client.tokens["access_token"] = "new-access"
+
+    def request(method, url, **kwargs):
+        requests_made.append(kwargs["headers"]["Authorization"])
+        return x_response(401 if len(requests_made) == 1 else 201, {"data": {"id": "post"}})
+
+    monkeypatch.setattr(client, "_refresh", refresh)
+    monkeypatch.setattr(client.session, "request", request)
+    assert client.post("text", "media") == "post"
+    assert requests_made == ["Bearer access", "Bearer new-access"]
+    assert len(refreshes) == 1
+    monkeypatch.setattr(client.session, "request", lambda *args, **kwargs: x_response(401, {}))
+    with pytest.raises(requests.HTTPError):
+        client.reply("url", "post")
+    assert len(refreshes) == 2
+
+
+def test_oauth_timeout_does_not_replay_post(tmp_path, monkeypatch):
+    client = XClient("client", "", "access", "refresh", tmp_path / "x_tokens.json")
+    client.tokens["expires_at"] = 10000
+    monkeypatch.setattr("shaking_poster.x_api.time.time", lambda: 1000)
+    calls = []
+
+    def request(*args, **kwargs):
+        calls.append(True)
+        raise requests.Timeout("response lost")
+
+    monkeypatch.setattr(client.session, "request", request)
+    with pytest.raises(requests.Timeout):
+        client.post("text", "media")
+    assert len(calls) == 1
+
+
+def test_oauth_failed_refresh_requires_reauthorization_even_after_restart(tmp_path, monkeypatch):
+    path = tmp_path / "x_tokens.json"
+    client = XClient("client", "", "access", "refresh", path)
+    calls = []
+
+    def refresh(*args, **kwargs):
+        calls.append(True)
+        raise requests.Timeout("response lost")
+
+    monkeypatch.setattr(client.session, "post", refresh)
+    with pytest.raises(requests.Timeout):
+        client._refresh()
+    with pytest.raises(RuntimeError, match="manual recovery"):
+        client._refresh()
+    with pytest.raises(RuntimeError, match="manual recovery"):
+        client.post("text", "media")
+    with pytest.raises(RuntimeError, match="interrupted"):
+        XClient("client", "", "access", "refresh", path)
+    assert len(calls) == 1
+
+
+def test_oauth_missing_media_scope_blocks_requests(tmp_path, monkeypatch):
+    client = XClient("client", "", "access", "refresh", tmp_path / "x_tokens.json")
+    monkeypatch.setattr(client.session, "post", lambda *args, **kwargs: x_response(200, {
+        "access_token": "new-access", "refresh_token": "new-refresh",
+        "token_type": "bearer", "expires_in": 7200,
+        "scope": "tweet.read tweet.write users.read offline.access",
+    }))
+    with pytest.raises(ValueError, match="lack required"):
+        client.post("text", "media")
+    assert client.tokens["refresh_pending"] is True
+
+
+def test_oauth_rotation_save_failure_prevents_reusing_consumed_refresh_token(tmp_path, monkeypatch):
+    path = tmp_path / "x_tokens.json"
+    client = XClient("client", "", "access", "refresh", path)
+    save = client._save_tokens
+
+    def fail_rotated_save(tokens):
+        if not tokens["refresh_pending"]:
+            raise OSError("disk full")
+        save(tokens)
+
+    monkeypatch.setattr(client, "_save_tokens", fail_rotated_save)
+    monkeypatch.setattr(client.session, "post", lambda *args, **kwargs: x_response(200, {
+        "access_token": "new-access", "refresh_token": "new-refresh",
+        "token_type": "bearer", "expires_in": 7200,
+    }))
+    with pytest.raises(OSError, match="disk full"):
+        client._refresh()
+    with pytest.raises(RuntimeError, match="manual recovery"):
+        client._refresh()
+    with pytest.raises(RuntimeError, match="interrupted"):
+        XClient("client", "", "access", "refresh", path)
+
+
+def test_capture_real_animated_page(tmp_path, report, snapshot):
+    snapshot_json = json.dumps(snapshot, ensure_ascii=False).replace("&", "&amp;").replace("'", "&#39;")
+    paths = "<path class='prefecture shaking' d='M5 5h20v20H5z'/>" + "".join(
+        "<path class='prefecture' d='M50 50h10v10H50z'/>" for _ in range(46)
+    )
+    html = f"""<!doctype html><style>
+    .map-stage {{ width: 620px; height: 550px; background: white }}
+    svg {{ width: 620px; height: 550px }}
+    .shaking {{ animation: shake .33s infinite alternate; fill: red }}
+    @keyframes shake {{ from {{ transform: translateX(0px) }} to {{ transform: translateX(15px) }} }}
+    </style><div class='map-stage is-previewing' data-event-id='{snapshot["event"]["id"]}'
+      data-event-snapshot='{snapshot_json}'><svg>{paths}</svg></div>""".encode("utf-8")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/" + snapshot["event"]["id"]:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        store = Store(tmp_path / "jobs.db")
+        store.enqueue(report)
+        job = store.claim()
+        process_job(store, job, f"http://127.0.0.1:{server.server_port}", tmp_path, None)
+        assert state(store, job["id"])["state"] == "previewed"
+        gif = (tmp_path / f"{job['eid']}-{job['id']}.gif").read_bytes()
+        image = Image.open(io.BytesIO(gif))
+        assert image.size == (1100, 700)
+        assert image.n_frames > 1
+        assert len(gif) < 15_000_000
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()

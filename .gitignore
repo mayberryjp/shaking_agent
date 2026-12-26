@@ -1,0 +1,6 @@
+.env
+compose.local.yaml
+__pycache__/
+.pytest_cache/
+data/
+*.pyc
