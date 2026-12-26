@@ -1,6 +1,6 @@
 services:
   shaking-poster:
-    build: .
+    image: mayberry4477/shaking_agent:latest
     restart: unless-stopped
     environment:
       YURE_URL: "https://yure.fyi"

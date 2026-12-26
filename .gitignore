@@ -4,3 +4,15 @@ __pycache__/
 .pytest_cache/
 data/
 *.pyc
+*.pyo
+*$py.class
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+.coverage
+htmlcov/
+coverage.xml
+build/
+dist/

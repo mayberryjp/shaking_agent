@@ -9,7 +9,7 @@ The reply is a second API write. [X's published pricing](https://docs.x.com/x-ap
 ## Setup
 
 1. Copy `compose.example.yaml` to `compose.local.yaml` and edit its `environment` section. The local file is gitignored and excluded from the build context; keep it private and never commit credentials. Escape any literal `$` in a Compose value as `$$`. The default is `POST_ENABLED: "false"`: GIFs are saved to the persistent data volume, not posted. For actual posts, set it to `"true"` and supply OAuth 2.0 credentials as described below. API access and charges depend on your X plan. If you change `PORT` or `DATA_DIR`, also update the container port mapping or volume mount to match.
-2. Run `docker compose -f compose.local.yaml up --build -d`. Inspect with `docker compose -f compose.local.yaml logs -f`.
+2. Run `docker compose -f compose.local.yaml pull`, then `docker compose -f compose.local.yaml up -d`. Inspect with `docker compose -f compose.local.yaml logs -f`.
 3. Add the poster endpoint to the sender's comma-separated `RECEIVER_URLS`. If the sender runs on the same host with appropriate network access, use `http://HOST:8081/earthquakes`; for containers on the same Docker network use `http://shaking-poster:8081/earthquakes` and attach both services to that network. Compose publishes the port **only to host loopback** by default. Change networking deliberately if the sender is remote.
 4. Send a test report and inspect the GIF in the named volume, for example `docker compose -f compose.local.yaml exec shaking-poster ls -l /data`. To copy it locally, use `docker compose -f compose.local.yaml cp shaking-poster:/data/EVENT-JOB.gif ./preview.gif`.
 5. Once the preview and X credentials are verified, set `POST_ENABLED: "true"` in `compose.local.yaml` and recreate the service with `docker compose -f compose.local.yaml up -d`. Previewed jobs are not automatically posted; requeue a particular job as described below, or wait for a new update.
@@ -36,7 +36,7 @@ Set these values in your private Compose file:
 3. With Docker running, build the image and run the helper:
 
 ```sh
-docker compose -f compose.local.yaml build
+docker compose -f compose.local.yaml pull
 docker compose -f compose.local.yaml run --rm -p 127.0.0.1:8787:8787 shaking-poster python -m shaking_poster.authorize --listen-host 0.0.0.0 --no-browser
 ```
 
@@ -56,6 +56,36 @@ Rotated access and refresh tokens are saved atomically in `DATA_DIR/x_tokens.jso
 If refreshing fails or is interrupted, the app stops using those tokens rather than repeatedly submitting a possibly consumed refresh token. Stop the service and rerun the authorization helper with `--replace`, then recreate the service. Do the same when changing the posting account or client, updating the Client ID and Secret as needed. If supplying external tokens instead, update your private Compose file and remove only `/data/x_tokens.json` before restarting. Resolve any uncertain posts/replies separately before retrying them.
 
 The HTTP endpoint accepts the sender's `POST /earthquakes` JSON report, and responds successfully only after persisting it. It has **no authentication**: keep it on a trusted private network, never expose it publicly, and apply firewall rules. Run only one app instance per data volume. Back up the volume; it contains the durable queue and posting history.
+
+## Development and CI
+
+Applicable guidance comes from [mayberryjp/coding_standards](https://github.com/mayberryjp/coding_standards/blob/main/BACKEND_CODING_STANDARDS.md), especially its Python quality gates, Docker/Compose rules, and single-workflow Docker publishing standard.
+
+```sh
+python -m pip install ".[dev]"
+python -m playwright install chromium --only-shell
+python -m ruff check .
+python -m mypy shaking_poster
+python -m bandit -r shaking_poster
+python -m pytest --cov --cov-fail-under=80
+```
+
+On Linux, install Noto Sans CJK and use `python -m playwright install --with-deps chromium --only-shell`. `Makefile` provides equivalent `install`, `lint`, `typecheck`, `security`, `test`, `docker-build`, and `docker-run` targets.
+
+The single `.github/workflows/docker-publish.yml` runs these checks and validates Compose on pull requests, pushes to `main`, and manual runs. It builds and smoke-tests the non-root container, including Chromium launch, writable storage, `/health`, and `/ready`. Tests use local fixtures and mocked X requests, never real posts or credentials.
+
+Only successful runs on `main` publish to Docker Hub:
+
+- `mayberry4477/shaking_agent:latest`
+- `mayberry4477/shaking_agent:<full commit SHA>`
+
+Publishing requires repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`, with write access to that Docker Hub namespace. Pull requests never log in or publish. Actions are pinned to commit SHAs, token permissions are read-only, and builds use `no-cache: true`.
+
+Compose references the published image instead of a local build. For an unpublished local change, run `docker build -t mayberry4477/shaking_agent:dev .` and set the private Compose file's `image` to `mayberry4477/shaking_agent:dev` (or use `SHAKING_POSTER_IMAGE` with the default Compose file). Do not pull when using that local image.
+
+`GET /health` reports that the HTTP process is alive; `GET /ready` checks the queue database and returns 503 when it is unavailable. Readiness intentionally does not call X or Yure or verify the worker's progress; it incurs no downstream API charges. There is no container healthcheck; the deployment platform should probe these endpoints.
+
+Scope adaptations: this app retains its existing package layout, standard-library HTTP server, and in-process worker. PostgreSQL, SQLAlchemy/Alembic, Bottle/Waitress, multi-process supervisord, and frontend tooling are not introduced. SQLite and JST earthquake display remain unchanged. Environment variables stay in Compose, not a separate example env file.
 
 ## Updates and recovery
 

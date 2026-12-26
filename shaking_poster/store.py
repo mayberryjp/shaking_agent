@@ -1,12 +1,14 @@
 import json
 import sqlite3
 import time
+from pathlib import Path
+from typing import Any
 
 from .report import report_signature, validate_report
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path: str | Path) -> None:
         self.path = str(path)
         with self.connect() as db:
             db.executescript("""
@@ -36,70 +38,98 @@ class Store:
                 );
             """)
 
-    def recover(self):
+    def recover(self) -> None:
         with self.connect() as db:
             # A crash while contacting X must never automatically create a duplicate.
-            db.execute("UPDATE jobs SET state='uncertain', error='Restarted during X post creation; inspect X before resolving' WHERE state='posting'")
+            db.execute(
+                "UPDATE jobs SET state='uncertain', error='Restarted during X post creation; inspect X before resolving' WHERE state='posting'"
+            )
             db.execute("UPDATE jobs SET state='pending' WHERE state='processing'")
-            db.execute("UPDATE replies SET state='uncertain', error='Restarted during X reply creation; inspect X before resolving' WHERE state='replying'")
+            db.execute(
+                "UPDATE replies SET state='uncertain', error='Restarted during X reply creation; inspect X before resolving' WHERE state='replying'"
+            )
 
-    def connect(self):
+    def connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
         return db
 
-    def enqueue(self, report):
+    def enqueue(self, report: dict[str, Any]) -> bool:
         eid = validate_report(report)
         signature = report_signature(report)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            last = db.execute("SELECT signature FROM jobs WHERE eid=? ORDER BY id DESC LIMIT 1", (eid,)).fetchone()
+            last = db.execute(
+                "SELECT signature FROM jobs WHERE eid=? ORDER BY id DESC LIMIT 1", (eid,)
+            ).fetchone()
             if last and last["signature"] == signature:
                 return False
             db.execute("UPDATE jobs SET state='superseded' WHERE eid=? AND state='pending'", (eid,))
             db.execute(
                 "INSERT INTO jobs(eid,signature,report,state,created) VALUES(?,?,?,'pending',?)",
-                (eid, signature, json.dumps(report, ensure_ascii=False, allow_nan=False), time.time()),
+                (
+                    eid,
+                    signature,
+                    json.dumps(report, ensure_ascii=False, allow_nan=False),
+                    time.time(),
+                ),
             )
         return True
 
-    def claim(self):
+    def claim(self) -> dict[str, Any] | None:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             job = db.execute(
                 "SELECT * FROM jobs WHERE state='pending' AND next_attempt<=? "
                 "AND NOT EXISTS (SELECT 1 FROM jobs u WHERE u.eid=jobs.eid AND u.state='uncertain') "
-                "ORDER BY id LIMIT 1", (time.time(),)
+                "ORDER BY id LIMIT 1",
+                (time.time(),),
             ).fetchone()
             if job:
                 db.execute("UPDATE jobs SET state='processing' WHERE id=?", (job["id"],))
             return dict(job) if job else None
 
-    def superseded(self, job):
+    def superseded(self, job: dict[str, Any]) -> bool:
         with self.connect() as db:
-            newer = db.execute("SELECT 1 FROM jobs WHERE eid=? AND id>? LIMIT 1", (job["eid"], job["id"])).fetchone()
+            newer = db.execute(
+                "SELECT 1 FROM jobs WHERE eid=? AND id>? LIMIT 1", (job["eid"], job["id"])
+            ).fetchone()
             if newer:
                 db.execute("UPDATE jobs SET state='superseded' WHERE id=?", (job["id"],))
             return bool(newer)
 
-    def is_published(self, eid, signature):
+    def is_published(self, eid: str, signature: str) -> bool:
         with self.connect() as db:
             row = db.execute("SELECT signature FROM published WHERE eid=?", (eid,)).fetchone()
             return bool(row and row["signature"] == signature)
 
-    def set_state(self, job_id, state, error=None, delay=0, post_id=None):
+    def set_state(
+        self,
+        job_id: int,
+        state: str,
+        error: str | None = None,
+        delay: float = 0,
+        post_id: str | None = None,
+    ) -> None:
         with self.connect() as db:
-            db.execute("UPDATE jobs SET state=?, error=?, next_attempt=?, post_id=? WHERE id=?",
-                       (state, error, time.time() + delay, post_id, job_id))
+            db.execute(
+                "UPDATE jobs SET state=?, error=?, next_attempt=?, post_id=? WHERE id=?",
+                (state, error, time.time() + delay, post_id, job_id),
+            )
 
-    def mark_posting(self, job, signature, reply_url):
+    def mark_posting(self, job: dict[str, Any], signature: str, reply_url: str) -> bool:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            newer = db.execute("SELECT 1 FROM jobs WHERE eid=? AND id>? LIMIT 1", (job["eid"], job["id"])).fetchone()
+            newer = db.execute(
+                "SELECT 1 FROM jobs WHERE eid=? AND id>? LIMIT 1", (job["eid"], job["id"])
+            ).fetchone()
             if newer:
                 db.execute("UPDATE jobs SET state='superseded' WHERE id=?", (job["id"],))
                 return False
-            db.execute("UPDATE jobs SET state='posting', snapshot_signature=? WHERE id=?", (signature, job["id"]))
+            db.execute(
+                "UPDATE jobs SET state='posting', snapshot_signature=? WHERE id=?",
+                (signature, job["id"]),
+            )
             db.execute(
                 "INSERT INTO replies(job_id,url,state) VALUES(?,?,'waiting') "
                 "ON CONFLICT(job_id) DO UPDATE SET url=excluded.url, state='waiting', "
@@ -108,15 +138,22 @@ class Store:
             )
             return True
 
-    def complete(self, job, signature, post_id):
+    def complete(self, job: dict[str, Any], signature: str, post_id: str) -> None:
         with self.connect() as db:
-            db.execute("UPDATE jobs SET state='done', post_id=?, error=NULL WHERE id=?", (post_id, job["id"]))
-            db.execute("INSERT INTO published(eid,signature) VALUES(?,?) ON CONFLICT(eid) DO UPDATE SET signature=excluded.signature",
-                       (job["eid"], signature))
-            db.execute("UPDATE replies SET state='pending', post_id=?, error=NULL WHERE job_id=? AND state='waiting'",
-                       (post_id, job["id"]))
+            db.execute(
+                "UPDATE jobs SET state='done', post_id=?, error=NULL WHERE id=?",
+                (post_id, job["id"]),
+            )
+            db.execute(
+                "INSERT INTO published(eid,signature) VALUES(?,?) ON CONFLICT(eid) DO UPDATE SET signature=excluded.signature",
+                (job["eid"], signature),
+            )
+            db.execute(
+                "UPDATE replies SET state='pending', post_id=?, error=NULL WHERE job_id=? AND state='waiting'",
+                (post_id, job["id"]),
+            )
 
-    def claim_reply(self):
+    def claim_reply(self) -> dict[str, Any] | None:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             reply = db.execute(
@@ -127,28 +164,36 @@ class Store:
                 db.execute("UPDATE replies SET state='replying' WHERE job_id=?", (reply["job_id"],))
             return dict(reply) if reply else None
 
-    def finish_reply(self, job_id, reply_id):
+    def finish_reply(self, job_id: int, reply_id: str) -> None:
         with self.connect() as db:
-            db.execute("UPDATE replies SET state='done', reply_id=?, error=NULL WHERE job_id=?",
-                       (reply_id, job_id))
+            db.execute(
+                "UPDATE replies SET state='done', reply_id=?, error=NULL WHERE job_id=?",
+                (reply_id, job_id),
+            )
 
-    def uncertain_reply(self, job_id, error):
+    def uncertain_reply(self, job_id: int, error: str) -> None:
         with self.connect() as db:
-            db.execute("UPDATE replies SET state='uncertain', error=? WHERE job_id=?", (error, job_id))
+            db.execute(
+                "UPDATE replies SET state='uncertain', error=? WHERE job_id=?", (error, job_id)
+            )
 
-    def resolve_reply(self, job_id, posted_id=None):
+    def resolve_reply(self, job_id: int, posted_id: str | None = None) -> None:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             reply = db.execute("SELECT state FROM replies WHERE job_id=?", (job_id,)).fetchone()
             if not reply or reply["state"] != "uncertain":
                 raise ValueError("Reply must be uncertain")
             if posted_id:
-                db.execute("UPDATE replies SET state='done', reply_id=?, error=NULL WHERE job_id=?",
-                           (posted_id, job_id))
+                db.execute(
+                    "UPDATE replies SET state='done', reply_id=?, error=NULL WHERE job_id=?",
+                    (posted_id, job_id),
+                )
             else:
-                db.execute("UPDATE replies SET state='pending', error=NULL WHERE job_id=?", (job_id,))
+                db.execute(
+                    "UPDATE replies SET state='pending', error=NULL WHERE job_id=?", (job_id,)
+                )
 
-    def resolve(self, job_id, posted_id=None):
+    def resolve(self, job_id: int, posted_id: str | None = None) -> None:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -157,10 +202,20 @@ class Store:
             if posted_id:
                 if job["state"] != "uncertain" or not job["snapshot_signature"]:
                     raise ValueError("Only uncertain posts can be marked as posted")
-                db.execute("UPDATE jobs SET state='done', post_id=?, error=NULL WHERE id=?", (posted_id, job_id))
-                db.execute("INSERT INTO published(eid,signature) VALUES(?,?) ON CONFLICT(eid) DO UPDATE SET signature=excluded.signature",
-                           (job["eid"], job["snapshot_signature"]))
-                db.execute("UPDATE replies SET state='pending', post_id=?, error=NULL WHERE job_id=? AND state='waiting'",
-                           (posted_id, job_id))
+                db.execute(
+                    "UPDATE jobs SET state='done', post_id=?, error=NULL WHERE id=?",
+                    (posted_id, job_id),
+                )
+                db.execute(
+                    "INSERT INTO published(eid,signature) VALUES(?,?) ON CONFLICT(eid) DO UPDATE SET signature=excluded.signature",
+                    (job["eid"], job["snapshot_signature"]),
+                )
+                db.execute(
+                    "UPDATE replies SET state='pending', post_id=?, error=NULL WHERE job_id=? AND state='waiting'",
+                    (posted_id, job_id),
+                )
             else:
-                db.execute("UPDATE jobs SET state='pending', next_attempt=0, error=NULL WHERE id=?", (job_id,))
+                db.execute(
+                    "UPDATE jobs SET state='pending', next_attempt=0, error=NULL WHERE id=?",
+                    (job_id,),
+                )

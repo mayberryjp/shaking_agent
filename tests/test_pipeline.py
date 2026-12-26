@@ -2,6 +2,7 @@ import copy
 import io
 import json
 import os
+import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -9,7 +10,7 @@ import pytest
 import requests
 from PIL import Image
 
-from shaking_poster.__main__ import make_handler, process_job, process_reply, post_text
+from shaking_poster.__main__ import make_handler, post_text, process_job, process_reply
 from shaking_poster.report import report_signature, validate_report, verify_snapshot
 from shaking_poster.store import Store
 from shaking_poster.x_api import XClient
@@ -18,24 +19,39 @@ from shaking_poster.x_api import XClient
 @pytest.fixture
 def report():
     return {
-        "items": [{
-            "jma_eid": "20261226164428", "prefecture_name": "Niigata", "prefecture_code": "15",
-            "prefecture_maxi": 1, "max_intensity": 1, "jma_mag": "2.3",
-            "jma_at": "2026-12-26T16:44:00+09:00", "mqtt_uuid": "first",
-        }],
-        "latitude": 37.8, "longitude": 139.3,
+        "items": [
+            {
+                "jma_eid": "20261226164428",
+                "prefecture_name": "Niigata",
+                "prefecture_code": "15",
+                "prefecture_maxi": 1,
+                "max_intensity": 1,
+                "jma_mag": "2.3",
+                "jma_at": "2026-12-26T16:44:00+09:00",
+                "mqtt_uuid": "first",
+            }
+        ],
+        "latitude": 37.8,
+        "longitude": 139.3,
     }
 
 
 @pytest.fixture
 def snapshot():
     return {
-        "demo": False, "intensity_ambiguous": True,
+        "demo": False,
+        "intensity_ambiguous": True,
         "event": {
-            "id": "20261226164428", "occurred_at": "2026-12-26T16:44:00+09:00",
-            "location": "Kaetsu, Niigata Prefecture", "location_ja": "",
-            "latitude": 37.8, "longitude": 139.3, "depth_km": None, "magnitude": 2.3,
-            "max_intensity": 1, "observations": [{"prefecture": "新潟県", "intensity": 1}],
+            "id": "20261226164428",
+            "occurred_at": "2026-12-26T16:44:00+09:00",
+            "location": "Kaetsu, Niigata Prefecture",
+            "location_ja": "",
+            "latitude": 37.8,
+            "longitude": 139.3,
+            "depth_km": None,
+            "magnitude": 2.3,
+            "max_intensity": 1,
+            "observations": [{"prefecture": "新潟県", "intensity": 1}],
         },
     }
 
@@ -51,8 +67,11 @@ def test_validate_and_snapshot_reject_wrong_event_or_stale_data(report, snapshot
     for update in ({"demo": True}, {"intensity_ambiguous": False}):
         with pytest.raises(ValueError):
             verify_snapshot({**snapshot, **update}, report, eid)
-    for key, value in (("id", "20261226164429"), ("magnitude", 4.0),
-                       ("observations", [{"prefecture": "新潟県", "intensity": 2}])):
+    for key, value in (
+        ("id", "20261226164429"),
+        ("magnitude", 4.0),
+        ("observations", [{"prefecture": "新潟県", "intensity": 2}]),
+    ):
         wrong = copy.deepcopy(snapshot)
         wrong["event"][key] = value
         with pytest.raises(ValueError):
@@ -115,8 +134,38 @@ def test_http_accepts_sender_and_rejects_bad_requests(tmp_path, report):
         server.server_close()
 
 
+@pytest.mark.parametrize("database_ready", [True, False])
+def test_health_and_database_readiness(tmp_path, monkeypatch, database_ready):
+    store = Store(tmp_path / "jobs.db")
+    if not database_ready:
+
+        def unavailable():
+            raise sqlite3.OperationalError("private database failure")
+
+        monkeypatch.setattr(store, "connect", unavailable)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(store))
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        assert requests.get(base + "/health", timeout=5).json() == {
+            "status": "ok",
+            "service": "shaking-poster",
+        }
+        ready = requests.get(base + "/ready", timeout=5)
+        assert ready.status_code == (200 if database_ready else 503)
+        assert ready.json()["status"] == ("ok" if database_ready else "error")
+        assert "private database failure" not in ready.text
+        assert requests.get(base + "/unknown", timeout=5).status_code == 404
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
 def test_uncertain_post_is_not_retried_and_can_be_resolved(tmp_path, report, snapshot, monkeypatch):
     from shaking_poster import render
+
     store = Store(tmp_path / "jobs.db")
     store.enqueue(report)
     job = store.claim()
@@ -138,6 +187,7 @@ def test_uncertain_post_is_not_retried_and_can_be_resolved(tmp_path, report, sna
 
 def test_preview_does_not_count_as_post(tmp_path, report, snapshot, monkeypatch):
     from shaking_poster import render
+
     store = Store(tmp_path / "jobs.db")
     store.enqueue(report)
     job = store.claim()
@@ -153,6 +203,7 @@ def test_preview_does_not_count_as_post(tmp_path, report, snapshot, monkeypatch)
 
 def test_success_and_unchanged_snapshot_do_not_repost(tmp_path, report, snapshot, monkeypatch):
     from shaking_poster import render
+
     store = Store(tmp_path / "jobs.db")
     store.enqueue(report)
     monkeypatch.setattr(render, "render", lambda *args: (b"GIF", snapshot["event"], {"Niigata": 1}))
@@ -185,6 +236,7 @@ def test_success_and_unchanged_snapshot_do_not_repost(tmp_path, report, snapshot
 
 def test_link_reply_targets_parent_and_survives_restart(tmp_path, report, snapshot, monkeypatch):
     from shaking_poster import render
+
     store = Store(tmp_path / "jobs.db")
     store.enqueue(report)
     monkeypatch.setattr(render, "render", lambda *args: (b"GIF", snapshot["event"], {"Niigata": 1}))
@@ -210,7 +262,9 @@ def test_link_reply_targets_parent_and_survives_restart(tmp_path, report, snapsh
     reply = store.claim_reply()
     process_reply(store, reply, client)
     with store.connect() as db:
-        row = db.execute("SELECT state, post_id, reply_id FROM replies WHERE job_id=?", (job["id"],)).fetchone()
+        row = db.execute(
+            "SELECT state, post_id, reply_id FROM replies WHERE job_id=?", (job["id"],)
+        ).fetchone()
     assert tuple(row) == ("done", "parent", "reply")
     assert store.claim_reply() is None
 
@@ -236,7 +290,9 @@ def test_uncertain_reply_recovery_does_not_repeat_main_post(tmp_path, report):
     assert store.claim_reply() is None
     store.resolve_reply(job["id"], "reply")
     with store.connect() as db:
-        result = db.execute("SELECT state, reply_id FROM replies WHERE job_id=?", (job["id"],)).fetchone()
+        result = db.execute(
+            "SELECT state, reply_id FROM replies WHERE job_id=?", (job["id"],)
+        ).fetchone()
     assert tuple(result) == ("done", "reply")
 
 
@@ -281,8 +337,12 @@ def test_x_chunked_upload_and_processing(tmp_path, monkeypatch):
     assert client.post("hello", "10") == "99"
     assert client.reply("https://yure.fyi/20261226164428", "99") == "99"
     assert [call[1] for call in calls] == [
-        "/2/media/upload/initialize", "/2/media/upload/10/append",
-        "/2/media/upload/10/finalize", "/2/media/upload", "/2/tweets", "/2/tweets",
+        "/2/media/upload/initialize",
+        "/2/media/upload/10/append",
+        "/2/media/upload/10/finalize",
+        "/2/media/upload",
+        "/2/tweets",
+        "/2/tweets",
     ]
     assert calls[0][2]["json"]["media_category"] == "tweet_gif"
     assert calls[-2][2]["json"]["media"]["media_ids"] == ["10"]
@@ -299,6 +359,27 @@ def test_invalid_x_post_id_is_not_treated_as_success(tmp_path, monkeypatch):
         client.post("text", "media")
     with pytest.raises(ValueError):
         client.reply("https://yure.fyi/20261226164428", "parent")
+
+
+def test_x_rejects_non_object_response(tmp_path, monkeypatch):
+    client = XClient("client", "", "access", "refresh", tmp_path / "x_tokens.json")
+    client.tokens["expires_at"] = 10000
+    monkeypatch.setattr("shaking_poster.x_api.time.time", lambda: 1000)
+    monkeypatch.setattr(
+        client.session, "request", lambda *args, **kwargs: x_response(200, [])
+    )
+    with pytest.raises(ValueError, match="invalid response object"):
+        client.post("text", "media")
+
+
+@pytest.mark.parametrize("media_id", [None, ""])
+def test_x_rejects_invalid_upload_id(tmp_path, monkeypatch, media_id):
+    client = XClient("client", "", "access", "refresh", tmp_path / "x_tokens.json")
+    monkeypatch.setattr(
+        client, "_request", lambda *args, **kwargs: {"data": {"id": media_id}}
+    )
+    with pytest.raises(ValueError, match="invalid media ID"):
+        client.upload(b"GIF")
 
 
 def x_response(status, body):
@@ -327,11 +408,16 @@ def test_oauth_refresh_persists_rotation_and_uses_bearer(tmp_path, monkeypatch, 
         else:
             assert kwargs["auth"] is None
             assert kwargs["data"]["client_id"] == "client"
-        return x_response(200, {
-            "access_token": "rotated-access", "refresh_token": "rotated-refresh",
-            "token_type": "bearer", "expires_in": 7200,
-            "scope": "tweet.read tweet.write users.read media offline.access",
-        })
+        return x_response(
+            200,
+            {
+                "access_token": "rotated-access",
+                "refresh_token": "rotated-refresh",
+                "token_type": "bearer",
+                "expires_in": 7200,
+                "scope": "tweet.read tweet.write users.read media offline.access",
+            },
+        )
 
     def request(method, url, **kwargs):
         assert kwargs["headers"]["Authorization"] == "Bearer rotated-access"
@@ -417,11 +503,20 @@ def test_oauth_failed_refresh_requires_reauthorization_even_after_restart(tmp_pa
 
 def test_oauth_missing_media_scope_blocks_requests(tmp_path, monkeypatch):
     client = XClient("client", "", "access", "refresh", tmp_path / "x_tokens.json")
-    monkeypatch.setattr(client.session, "post", lambda *args, **kwargs: x_response(200, {
-        "access_token": "new-access", "refresh_token": "new-refresh",
-        "token_type": "bearer", "expires_in": 7200,
-        "scope": "tweet.read tweet.write users.read offline.access",
-    }))
+    monkeypatch.setattr(
+        client.session,
+        "post",
+        lambda *args, **kwargs: x_response(
+            200,
+            {
+                "access_token": "new-access",
+                "refresh_token": "new-refresh",
+                "token_type": "bearer",
+                "expires_in": 7200,
+                "scope": "tweet.read tweet.write users.read offline.access",
+            },
+        ),
+    )
     with pytest.raises(ValueError, match="lack required"):
         client.post("text", "media")
     assert client.tokens["refresh_pending"] is True
@@ -438,10 +533,19 @@ def test_oauth_rotation_save_failure_prevents_reusing_consumed_refresh_token(tmp
         save(tokens)
 
     monkeypatch.setattr(client, "_save_tokens", fail_rotated_save)
-    monkeypatch.setattr(client.session, "post", lambda *args, **kwargs: x_response(200, {
-        "access_token": "new-access", "refresh_token": "new-refresh",
-        "token_type": "bearer", "expires_in": 7200,
-    }))
+    monkeypatch.setattr(
+        client.session,
+        "post",
+        lambda *args, **kwargs: x_response(
+            200,
+            {
+                "access_token": "new-access",
+                "refresh_token": "new-refresh",
+                "token_type": "bearer",
+                "expires_in": 7200,
+            },
+        ),
+    )
     with pytest.raises(OSError, match="disk full"):
         client._refresh()
     with pytest.raises(RuntimeError, match="manual recovery"):
@@ -451,7 +555,9 @@ def test_oauth_rotation_save_failure_prevents_reusing_consumed_refresh_token(tmp
 
 
 def test_capture_real_animated_page(tmp_path, report, snapshot):
-    snapshot_json = json.dumps(snapshot, ensure_ascii=False).replace("&", "&amp;").replace("'", "&#39;")
+    snapshot_json = (
+        json.dumps(snapshot, ensure_ascii=False).replace("&", "&amp;").replace("'", "&#39;")
+    )
     paths = "<path class='prefecture shaking' d='M5 5h20v20H5z'/>" + "".join(
         "<path class='prefecture' d='M50 50h10v10H50z'/>" for _ in range(46)
     )
@@ -461,7 +567,7 @@ def test_capture_real_animated_page(tmp_path, report, snapshot):
     .shaking {{ animation: shake .33s infinite alternate; fill: red }}
     @keyframes shake {{ from {{ transform: translateX(0px) }} to {{ transform: translateX(15px) }} }}
     </style><div class='map-stage is-previewing' data-event-id='{snapshot["event"]["id"]}'
-      data-event-snapshot='{snapshot_json}'><svg>{paths}</svg></div>""".encode("utf-8")
+      data-event-snapshot='{snapshot_json}'><svg>{paths}</svg></div>""".encode()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):

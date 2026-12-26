@@ -4,18 +4,20 @@ import os
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 import requests
 
 
-def save_tokens(path, tokens):
+def save_tokens(path: str | Path, tokens: dict[str, Any]) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                         prefix=".x_tokens-", delete=False) as file:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=".x_tokens-", delete=False
+        ) as file:
             temporary = Path(file.name)
             os.chmod(temporary, 0o600)
             json.dump(tokens, file, allow_nan=False)
@@ -27,12 +29,21 @@ def save_tokens(path, tokens):
             temporary.unlink()
 
 
-def oauth_tokens(result, client_id, refresh_token=None):
-    if (not isinstance(result, dict) or not isinstance(result.get("access_token"), str)
-            or not result["access_token"] or str(result.get("token_type", "")).lower() != "bearer"
-            or type(result.get("expires_in")) not in (int, float)
-            or not math.isfinite(result["expires_in"]) or result["expires_in"] <= 60):
-        raise ValueError("X returned invalid OAuth 2.0 tokens; reauthorize and replace the token file")
+def oauth_tokens(
+    result: object, client_id: str, refresh_token: str | None = None
+) -> dict[str, Any]:
+    if (
+        not isinstance(result, dict)
+        or not isinstance(result.get("access_token"), str)
+        or not result["access_token"]
+        or str(result.get("token_type", "")).lower() != "bearer"
+        or type(result.get("expires_in")) not in (int, float)
+        or not math.isfinite(result["expires_in"])
+        or result["expires_in"] <= 60
+    ):
+        raise ValueError(
+            "X returned invalid OAuth 2.0 tokens; reauthorize and replace the token file"
+        )
     refresh_token = result.get("refresh_token", refresh_token)
     if not isinstance(refresh_token, str) or not refresh_token:
         raise ValueError("X returned an invalid refresh token; authorize with offline.access")
@@ -41,17 +52,31 @@ def oauth_tokens(result, client_id, refresh_token=None):
         if not isinstance(scope, str):
             raise ValueError("X returned invalid OAuth 2.0 scopes")
         scopes = set(scope.split())
-        if not {"tweet.read", "tweet.write", "users.read", "offline.access"} <= scopes or not scopes & {"media", "media.write"}:
+        if not {
+            "tweet.read",
+            "tweet.write",
+            "users.read",
+            "offline.access",
+        } <= scopes or not scopes & {"media", "media.write"}:
             raise ValueError("X tokens lack required posting, media or offline scopes; reauthorize")
     return {
-        "client_id": client_id, "access_token": result["access_token"],
-        "refresh_token": refresh_token, "expires_at": time.time() + result["expires_in"],
+        "client_id": client_id,
+        "access_token": result["access_token"],
+        "refresh_token": refresh_token,
+        "expires_at": time.time() + result["expires_in"],
         "refresh_pending": False,
     }
 
 
 class XClient:
-    def __init__(self, client_id, client_secret, access_token, refresh_token, token_path):
+    def __init__(
+        self,
+        client_id: str | None,
+        client_secret: str | None,
+        access_token: str | None,
+        refresh_token: str | None,
+        token_path: str | Path,
+    ) -> None:
         if not client_id:
             raise ValueError("X_CLIENT_ID is required")
         self.session = requests.Session()
@@ -59,30 +84,44 @@ class XClient:
         self.client_id = client_id
         self.client_secret = client_secret
         self.token_path = Path(token_path)
-        self.tokens = {
-            "client_id": client_id, "access_token": access_token, "refresh_token": refresh_token,
-            "expires_at": 0, "refresh_pending": False,
+        self.tokens: dict[str, Any] = {
+            "client_id": client_id,
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expires_at": 0,
+            "refresh_pending": False,
         }
         if self.token_path.exists():
             self.tokens = json.loads(self.token_path.read_text(encoding="utf-8"))
-            if (not isinstance(self.tokens, dict) or self.tokens.get("client_id") != client_id
-                    or not isinstance(self.tokens.get("access_token"), str) or not self.tokens["access_token"]
-                    or not isinstance(self.tokens.get("refresh_token"), str) or not self.tokens["refresh_token"]
-                    or type(self.tokens.get("expires_at")) not in (int, float)
-                    or not math.isfinite(self.tokens["expires_at"])
-                    or type(self.tokens.get("refresh_pending")) is not bool):
-                raise ValueError("Invalid X token file or client ID mismatch; reauthorize and replace the token file")
+            if (
+                not isinstance(self.tokens, dict)
+                or self.tokens.get("client_id") != client_id
+                or not isinstance(self.tokens.get("access_token"), str)
+                or not self.tokens["access_token"]
+                or not isinstance(self.tokens.get("refresh_token"), str)
+                or not self.tokens["refresh_token"]
+                or type(self.tokens.get("expires_at")) not in (int, float)
+                or not math.isfinite(self.tokens["expires_at"])
+                or type(self.tokens.get("refresh_pending")) is not bool
+            ):
+                raise ValueError(
+                    "Invalid X token file or client ID mismatch; reauthorize and replace the token file"
+                )
         elif not access_token or not refresh_token:
             raise ValueError("Authorize first or supply X_ACCESS_TOKEN and X_REFRESH_TOKEN")
         if self.tokens["refresh_pending"]:
-            raise RuntimeError("X token refresh was interrupted; reauthorize and replace the token file")
+            raise RuntimeError(
+                "X token refresh was interrupted; reauthorize and replace the token file"
+            )
 
-    def _save_tokens(self, tokens):
+    def _save_tokens(self, tokens: dict[str, Any]) -> None:
         save_tokens(self.token_path, tokens)
 
-    def _refresh(self):
+    def _refresh(self) -> None:
         if self.tokens["refresh_pending"]:
-            raise RuntimeError("X token refresh needs manual recovery; reauthorize and replace the token file")
+            raise RuntimeError(
+                "X token refresh needs manual recovery; reauthorize and replace the token file"
+            )
         pending = {**self.tokens, "refresh_pending": True}
         self._save_tokens(pending)
         self.tokens = pending
@@ -92,8 +131,9 @@ class XClient:
             auth = (quote(self.client_id, safe=""), quote(self.client_secret, safe=""))
         else:
             data["client_id"] = self.client_id
-        response = self.session.post(self.base + "/2/oauth2/token", data=data, auth=auth,
-                                     timeout=30, allow_redirects=False)
+        response = self.session.post(
+            self.base + "/2/oauth2/token", data=data, auth=auth, timeout=30, allow_redirects=False
+        )
         response.raise_for_status()
         if response.status_code != 200:
             raise ValueError("X token endpoint returned an unexpected status")
@@ -101,39 +141,63 @@ class XClient:
         self._save_tokens(tokens)
         self.tokens = tokens
 
-    def _request(self, method, path, **kwargs):
+    def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         if self.tokens["refresh_pending"]:
-            raise RuntimeError("X token refresh needs manual recovery; reauthorize and replace the token file")
+            raise RuntimeError(
+                "X token refresh needs manual recovery; reauthorize and replace the token file"
+            )
         if time.time() >= self.tokens["expires_at"] - 60:
             self._refresh()
         response = self.session.request(
-            method, self.base + path, timeout=30,
+            method,
+            self.base + path,
+            timeout=30,
             headers={"Authorization": f"Bearer {self.tokens['access_token']}"},
-            allow_redirects=False, **kwargs,
+            allow_redirects=False,
+            **kwargs,
         )
         # Only replay after an explicit authentication rejection, never after a timeout.
         if response.status_code == 401:
             self._refresh()
             response = self.session.request(
-                method, self.base + path, timeout=30,
+                method,
+                self.base + path,
+                timeout=30,
                 headers={"Authorization": f"Bearer {self.tokens['access_token']}"},
-                allow_redirects=False, **kwargs,
+                allow_redirects=False,
+                **kwargs,
             )
         response.raise_for_status()
         if not 200 <= response.status_code < 300:
             raise ValueError("X API returned an unexpected status")
-        return response.json() if response.content else {}
+        if not response.content:
+            return {}
+        result = response.json()
+        if not isinstance(result, dict):
+            raise ValueError("X API returned an invalid response object")
+        return result
 
-    def upload(self, data):
-        result = self._request("POST", "/2/media/upload/initialize", json={
-            "media_type": "image/gif", "total_bytes": len(data), "media_category": "tweet_gif",
-        })
+    def upload(self, data: bytes) -> str:
+        result = self._request(
+            "POST",
+            "/2/media/upload/initialize",
+            json={
+                "media_type": "image/gif",
+                "total_bytes": len(data),
+                "media_category": "tweet_gif",
+            },
+        )
         media_id = result["data"]["id"]
+        if not isinstance(media_id, str) or not media_id:
+            raise ValueError("X returned an invalid media ID")
         chunk_size = 4 * 1024 * 1024
         for index, offset in enumerate(range(0, len(data), chunk_size)):
-            self._request("POST", f"/2/media/upload/{media_id}/append",
-                          data={"segment_index": str(index)},
-                          files={"media": ("replay.gif", data[offset:offset + chunk_size], "image/gif")})
+            self._request(
+                "POST",
+                f"/2/media/upload/{media_id}/append",
+                data={"segment_index": str(index)},
+                files={"media": ("replay.gif", data[offset : offset + chunk_size], "image/gif")},
+            )
         result = self._request("POST", f"/2/media/upload/{media_id}/finalize")
         info = result.get("data", {}).get("processing_info")
         deadline = time.monotonic() + 300
@@ -146,22 +210,30 @@ class XClient:
             if state not in ("pending", "in_progress") or time.monotonic() >= deadline:
                 raise RuntimeError(f"Unexpected or timed-out X media processing state: {state}")
             time.sleep(min(max(int(info.get("check_after_secs", 1)), 1), 30))
-            info = self._request("GET", "/2/media/upload",
-                                 params={"command": "STATUS", "media_id": media_id})["data"]["processing_info"]
+            info = self._request(
+                "GET", "/2/media/upload", params={"command": "STATUS", "media_id": media_id}
+            )["data"]["processing_info"]
         return media_id
 
-    def post(self, text, media_id):
-        result = self._request("POST", "/2/tweets", json={"text": text, "media": {"media_ids": [media_id]}})
+    def post(self, text: str, media_id: str) -> str:
+        result = self._request(
+            "POST", "/2/tweets", json={"text": text, "media": {"media_ids": [media_id]}}
+        )
         return self._post_id(result)
 
-    def reply(self, text, post_id):
-        result = self._request("POST", "/2/tweets", json={
-            "text": text, "reply": {"in_reply_to_tweet_id": post_id},
-        })
+    def reply(self, text: str, post_id: str) -> str:
+        result = self._request(
+            "POST",
+            "/2/tweets",
+            json={
+                "text": text,
+                "reply": {"in_reply_to_tweet_id": post_id},
+            },
+        )
         return self._post_id(result)
 
     @staticmethod
-    def _post_id(result):
+    def _post_id(result: dict[str, Any]) -> str:
         post_id = result["data"]["id"]
         if not isinstance(post_id, str) or not post_id:
             raise ValueError("X returned an invalid post ID")
