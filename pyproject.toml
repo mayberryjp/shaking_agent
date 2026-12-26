@@ -43,6 +43,7 @@ strict = true
 
 [tool.coverage.run]
 source = ["shaking_poster"]
+concurrency = ["greenlet", "thread"]
 
 [tool.coverage.report]
 show_missing = true
