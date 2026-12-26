@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 import os
 import tempfile
@@ -8,6 +9,10 @@ from typing import Any
 from urllib.parse import quote
 
 import requests
+
+from .diagnostics import describe_error
+
+log = logging.getLogger("shaking_poster")
 
 
 def save_tokens(path: str | Path, tokens: dict[str, Any]) -> None:
@@ -122,6 +127,15 @@ class XClient:
             raise RuntimeError(
                 "X token refresh needs manual recovery; reauthorize and replace the token file"
             )
+        log.info("x_token_refresh_started")
+        try:
+            self._refresh_tokens()
+        except Exception as exc:
+            log.error("x_token_refresh_failed action=check_refresh_state %s", describe_error(exc))
+            raise
+        log.info("x_token_refresh_completed")
+
+    def _refresh_tokens(self) -> None:
         pending = {**self.tokens, "refresh_pending": True}
         self._save_tokens(pending)
         self.tokens = pending

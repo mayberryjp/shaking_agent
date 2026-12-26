@@ -1,10 +1,13 @@
 import json
+import logging
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any
 
 from .report import report_signature, validate_report
+
+log = logging.getLogger("shaking_poster")
 
 
 class Store:
@@ -41,13 +44,29 @@ class Store:
     def recover(self) -> None:
         with self.connect() as db:
             # A crash while contacting X must never automatically create a duplicate.
-            db.execute(
+            posts = db.execute(
                 "UPDATE jobs SET state='uncertain', error='Restarted during X post creation; inspect X before resolving' WHERE state='posting'"
-            )
-            db.execute("UPDATE jobs SET state='pending' WHERE state='processing'")
-            db.execute(
+            ).rowcount
+            jobs = db.execute("UPDATE jobs SET state='pending' WHERE state='processing'").rowcount
+            replies = db.execute(
                 "UPDATE replies SET state='uncertain', error='Restarted during X reply creation; inspect X before resolving' WHERE state='replying'"
-            )
+            ).rowcount
+            uncertain_jobs = db.execute(
+                "SELECT COUNT(*) FROM jobs WHERE state='uncertain'"
+            ).fetchone()[0]
+            uncertain_replies = db.execute(
+                "SELECT COUNT(*) FROM replies WHERE state='uncertain'"
+            ).fetchone()[0]
+        log.log(
+            logging.WARNING if uncertain_jobs or uncertain_replies else logging.INFO,
+            "queue_recovery requeued_jobs=%s interrupted_posts=%s interrupted_replies=%s "
+            "uncertain_jobs=%s uncertain_replies=%s",
+            jobs,
+            posts,
+            replies,
+            uncertain_jobs,
+            uncertain_replies,
+        )
 
     def connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=30)
@@ -60,21 +79,35 @@ class Store:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             last = db.execute(
-                "SELECT signature FROM jobs WHERE eid=? ORDER BY id DESC LIMIT 1", (eid,)
+                "SELECT id, signature FROM jobs WHERE eid=? ORDER BY id DESC LIMIT 1", (eid,)
             ).fetchone()
             if last and last["signature"] == signature:
-                return False
-            db.execute("UPDATE jobs SET state='superseded' WHERE eid=? AND state='pending'", (eid,))
-            db.execute(
-                "INSERT INTO jobs(eid,signature,report,state,created) VALUES(?,?,?,'pending',?)",
-                (
-                    eid,
-                    signature,
-                    json.dumps(report, ensure_ascii=False, allow_nan=False),
-                    time.time(),
-                ),
-            )
-        return True
+                added = False
+                job_id = last["id"]
+                superseded = 0
+            else:
+                superseded = db.execute(
+                    "UPDATE jobs SET state='superseded' WHERE eid=? AND state='pending'", (eid,)
+                ).rowcount
+                cursor = db.execute(
+                    "INSERT INTO jobs(eid,signature,report,state,created) VALUES(?,?,?,'pending',?)",
+                    (
+                        eid,
+                        signature,
+                        json.dumps(report, ensure_ascii=False, allow_nan=False),
+                        time.time(),
+                    ),
+                )
+                added = True
+                job_id = cursor.lastrowid
+        log.info(
+            "report_%s event_id=%s job_id=%s superseded_jobs=%s",
+            "queued" if added else "duplicate",
+            eid,
+            job_id,
+            superseded,
+        )
+        return added
 
     def claim(self) -> dict[str, Any] | None:
         with self.connect() as db:
@@ -157,7 +190,7 @@ class Store:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             reply = db.execute(
-                "SELECT replies.* FROM replies JOIN jobs ON jobs.id=replies.job_id "
+                "SELECT replies.*, jobs.eid AS eid FROM replies JOIN jobs ON jobs.id=replies.job_id "
                 "WHERE replies.state='pending' AND jobs.state='done' ORDER BY replies.job_id LIMIT 1"
             ).fetchone()
             if reply:

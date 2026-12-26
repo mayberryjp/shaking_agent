@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import time
 from datetime import datetime
 from typing import Any
@@ -9,6 +10,8 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont
 from playwright.sync_api import sync_playwright
 
 from .report import LABELS, event_url, verify_snapshot
+
+log = logging.getLogger("shaking_poster")
 
 
 def _font(size: int) -> ImageFont.FreeTypeFont:
@@ -108,6 +111,7 @@ def render(
                 )
             stage = page.locator(".map-stage")
             stage.wait_for(state="visible", timeout=30000)
+            log.info("capture_waiting_for_verified_map event_id=%s", eid)
             page.wait_for_function(
                 """eid => {
                     const map = document.querySelector('.map-stage');
@@ -127,6 +131,7 @@ def render(
             event, observed = verify_snapshot(snapshot, report, eid)
             if stage.locator("path.prefecture.shaking").count() != len(observed):
                 raise ValueError("Yure map does not show the snapshot's observed prefectures")
+            log.info("capture_verified_map event_id=%s prefectures=%d", eid, len(observed))
             frames = []
             for _ in range(24):
                 if (

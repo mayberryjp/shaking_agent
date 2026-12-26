@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .diagnostics import describe_error
 from .report import LABELS, event_url, fingerprint
 from .store import Store
 from .x_api import XClient
@@ -54,51 +55,104 @@ def process_job(
 ) -> None:
     from .render import render
 
+    started = time.monotonic()
+    stage = "capture"
+    log.info("job_started event_id=%s job_id=%s stage=%s", job["eid"], job["id"], stage)
     try:
         report = json.loads(job["report"])
         gif, event, observed = render(base, job["eid"], report)
+        log.info(
+            "capture_completed event_id=%s job_id=%s duration_ms=%d gif_bytes=%d prefectures=%d",
+            job["eid"],
+            job["id"],
+            (time.monotonic() - started) * 1000,
+            len(gif),
+            len(observed),
+        )
+        stage = "prepare_post"
         signature = snapshot_signature(event, observed)
         if store.superseded(job):
-            log.info("Job %s superseded before posting", job["id"])
+            log.info("job_superseded event_id=%s job_id=%s", job["eid"], job["id"])
             return
         if store.is_published(job["eid"], signature):
             store.set_state(job["id"], "duplicate")
-            log.info("Job %s has no changes since the last post", job["id"])
+            log.info("job_unchanged event_id=%s job_id=%s", job["eid"], job["id"])
             return
         if client is None:
+            stage = "save_preview"
             preview = data_dir / f"{job['eid']}-{job['id']}.gif"
             preview.write_bytes(gif)
             store.set_state(job["id"], "previewed")
-            log.info("Job %s saved preview %s", job["id"], preview)
+            log.info("preview_saved event_id=%s job_id=%s", job["eid"], job["id"])
             return
+        stage = "media_upload"
+        upload_started = time.monotonic()
+        log.info("media_upload_started event_id=%s job_id=%s", job["eid"], job["id"])
         media_id = client.upload(gif)
+        log.info(
+            "media_upload_completed event_id=%s job_id=%s duration_ms=%d",
+            job["eid"],
+            job["id"],
+            (time.monotonic() - upload_started) * 1000,
+        )
+        stage = "prepare_post"
         if not store.mark_posting(job, signature, event_url(base, job["eid"])):
-            log.info("Job %s superseded during upload", job["id"])
+            log.info(
+                "job_superseded event_id=%s job_id=%s stage=media_upload", job["eid"], job["id"]
+            )
             return
     except Exception as exc:
-        log.exception("Job %s failed before post creation; will retry", job["id"])
-        store.set_state(job["id"], "pending", str(exc)[:1000], delay=60)
+        error = describe_error(exc)
+        log.error(
+            "job_retry event_id=%s job_id=%s stage=%s retry_seconds=60 %s",
+            job["eid"],
+            job["id"],
+            stage,
+            error,
+        )
+        store.set_state(job["id"], "pending", f"stage={stage} {error}", delay=60)
         return
+    log.info("post_started event_id=%s job_id=%s", job["eid"], job["id"])
     try:
         post_id = client.post(post_text(event, observed), media_id)
         store.complete(job, signature, post_id)
-        log.info("Job %s posted as %s", job["id"], post_id)
+        safe_post_id = post_id if re.fullmatch(r"[0-9]{1,32}", post_id) else "unavailable"
+        log.info(
+            "post_completed event_id=%s job_id=%s post_id=%s", job["eid"], job["id"], safe_post_id
+        )
     except Exception as exc:
         # A timeout, malformed response or database error can follow a successful post.
-        log.exception("Job %s may have been posted; manual resolution required", job["id"])
-        store.set_state(job["id"], "uncertain", str(exc)[:1000])
+        error = describe_error(exc)
+        log.error(
+            "post_uncertain event_id=%s job_id=%s action=manual_resolution %s",
+            job["eid"],
+            job["id"],
+            error,
+        )
+        store.set_state(job["id"], "uncertain", error)
 
 
 def process_reply(store: Store, reply: dict[str, Any], client: XClient) -> None:
+    log.info("reply_started event_id=%s job_id=%s", reply["eid"], reply["job_id"])
     try:
         reply_id = client.reply(reply["url"], reply["post_id"])
         store.finish_reply(reply["job_id"], reply_id)
-        log.info("Job %s link reply posted as %s", reply["job_id"], reply_id)
-    except Exception as exc:
-        log.exception(
-            "Job %s reply may have been posted; manual resolution required", reply["job_id"]
+        safe_reply_id = reply_id if re.fullmatch(r"[0-9]{1,32}", reply_id) else "unavailable"
+        log.info(
+            "reply_completed event_id=%s job_id=%s reply_id=%s",
+            reply["eid"],
+            reply["job_id"],
+            safe_reply_id,
         )
-        store.uncertain_reply(reply["job_id"], str(exc)[:1000])
+    except Exception as exc:
+        error = describe_error(exc)
+        log.error(
+            "reply_uncertain event_id=%s job_id=%s action=manual_resolution %s",
+            reply["eid"],
+            reply["job_id"],
+            error,
+        )
+        store.uncertain_reply(reply["job_id"], error)
 
 
 def worker(store: Store, base: str, data_dir: Path, client: XClient | None) -> None:
@@ -113,13 +167,13 @@ def worker(store: Store, base: str, data_dir: Path, client: XClient | None) -> N
                 process_job(store, job, base, data_dir, client)
             else:
                 time.sleep(2)
-        except Exception:
-            log.exception("Worker failed; retrying")
+        except Exception as exc:
+            log.error("worker_failed retry_seconds=2 %s", describe_error(exc))
             time.sleep(2)
             try:
                 store.recover()
-            except Exception:
-                log.exception("Unable to recover interrupted jobs")
+            except Exception as recovery_error:
+                log.error("queue_recovery_failed %s", describe_error(recovery_error))
 
 
 def make_handler(store: Store) -> type[BaseHTTPRequestHandler]:
@@ -145,8 +199,8 @@ def make_handler(store: Store) -> type[BaseHTTPRequestHandler]:
                 try:
                     with store.connect() as db:
                         db.execute("SELECT id FROM jobs LIMIT 1").fetchone()
-                except sqlite3.Error:
-                    log.exception("Readiness check failed")
+                except sqlite3.Error as exc:
+                    log.error("readiness_failed %s", describe_error(exc))
                     self.respond(
                         503,
                         {
@@ -178,17 +232,28 @@ def make_handler(store: Store) -> type[BaseHTTPRequestHandler]:
                 report = json.loads(body)
                 added = store.enqueue(report)
             except (ValueError, UnicodeDecodeError, OSError) as exc:
-                log.warning("Rejected report: %s", exc)
+                log.warning("report_rejected %s", describe_error(exc))
                 self.respond(400, "Invalid earthquake report")
                 return
-            except Exception:
-                log.exception("Could not persist report")
+            except Exception as exc:
+                log.error("report_persist_failed %s", describe_error(exc))
                 self.respond(500, "Could not persist report")
                 return
             self.respond(200, "Report queued" if added else "Duplicate report")
 
+        def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+            path = getattr(self, "path", "")
+            command = getattr(self, "command", "")
+            route = path if path in ("/health", "/ready", "/earthquakes") else "other"
+            method = command if command in ("GET", "POST") else "other"
+            level = (
+                logging.DEBUG if route in ("/health", "/ready") and code == 200 else logging.INFO
+            )
+            status = code if isinstance(code, int) and 100 <= code <= 599 else "unknown"
+            log.log(level, "http_request method=%s route=%s status=%s", method, route, status)
+
         def log_message(self, format: str, *args: Any) -> None:
-            log.info(format, *args)
+            log.warning("http_server_error")
 
     return Handler
 
@@ -222,8 +287,18 @@ def main() -> None:
             parser.error("Resolution requires exactly one of --posted or --retry")
         if args.resolve_reply is not None:
             store.resolve_reply(args.resolve_reply, args.posted)
+            log.info(
+                "reply_resolved job_id=%s outcome=%s",
+                args.resolve_reply,
+                "posted" if args.posted else "retry",
+            )
         else:
             store.resolve(args.resolve, args.posted)
+            log.info(
+                "job_resolved job_id=%s outcome=%s",
+                args.resolve,
+                "posted" if args.posted else "retry",
+            )
         return
     if args.posted or args.retry:
         parser.error("--posted and --retry require --resolve or --resolve-reply")

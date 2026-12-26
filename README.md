@@ -57,6 +57,16 @@ If refreshing fails or is interrupted, the app stops using those tokens rather t
 
 The HTTP endpoint accepts the sender's `POST /earthquakes` JSON report, and responds successfully only after persisting it. It has **no authentication**: keep it on a trusted private network, never expose it publicly, and apply firewall rules. Run only one app instance per data volume. Back up the volume; it contains the durable queue and posting history.
 
+### Logs and monitoring
+
+```sh
+docker compose -f compose.local.yaml logs --tail=100 -f shaking-poster
+```
+
+Logs include event and job IDs for queued reports, capture, previews, uploads, posts, replies, and retry or uncertain outcomes. Capture and upload completion include durations. `queue_recovery` reports interrupted work and existing uncertain jobs/replies at startup; uncertain outcomes require the manual checks below. Token refresh logs its outcome, never the token values. Failed jobs log a stage, exception type, application source location, a safe reason code for common known failures, and HTTP status where available rather than raw exception messages. Detailed errors are not retained, so these fields are the starting point for diagnosis.
+
+Health-check requests are logged only at `DEBUG`. The example Compose files rotate Docker `json-file` logs at approximately 10 MB per file, keeping three files; add the same `logging` section to an existing private Compose file and recreate the container to apply it. Rotation discards older logs. Configure external collection and alerts if needed; this app does not send alerts or verify worker progress through `/ready`. Logs and queue data can contain event and post IDs; protect them and review before sharing. The application avoids intentionally logging secrets, request URLs, or raw exception messages on handled receiver paths, but cannot guarantee third-party/runtime output is free of sensitive data. The separate authorization helper intentionally prints an authorization URL; treat it as sensitive.
+
 ## Development and CI
 
 Applicable guidance comes from [mayberryjp/coding_standards](https://github.com/mayberryjp/coding_standards/blob/main/BACKEND_CODING_STANDARDS.md), especially its Python quality gates, Docker/Compose rules, and single-workflow Docker publishing standard.

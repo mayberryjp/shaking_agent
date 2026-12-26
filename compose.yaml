@@ -2,6 +2,11 @@ services:
   shaking-poster:
     image: "${SHAKING_POSTER_IMAGE:-mayberry4477/shaking_agent:latest}"
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       YURE_URL: "${YURE_URL:-https://yure.fyi}"
       POST_ENABLED: "${POST_ENABLED:-false}"

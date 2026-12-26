@@ -1,6 +1,7 @@
 import copy
 import io
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -134,6 +135,84 @@ def test_http_accepts_sender_and_rejects_bad_requests(tmp_path, report):
         server.server_close()
 
 
+def test_report_logs_correlate_jobs_and_omit_request_secrets(tmp_path, report, caplog):
+    caplog.set_level(logging.INFO, logger="shaking_poster")
+    store = Store(tmp_path / "jobs.db")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(store))
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        assert requests.post(base + "/earthquakes", json=report, timeout=5).status_code == 200
+        assert requests.post(base + "/earthquakes", json=report, timeout=5).status_code == 200
+        assert requests.get(base + "/unknown?token=private-value", timeout=5).status_code == 404
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+    assert "report_queued event_id=20261226164428 job_id=1" in caplog.text
+    assert "report_duplicate event_id=20261226164428 job_id=1" in caplog.text
+    assert "route=other status=404" in caplog.text
+    assert "private-value" not in caplog.text
+
+
+def test_retry_logs_stage_and_sanitizes_error_and_persisted_state(
+    tmp_path, report, monkeypatch, caplog
+):
+    from shaking_poster import render
+
+    caplog.set_level(logging.INFO, logger="shaking_poster")
+    store = Store(tmp_path / "jobs.db")
+    store.enqueue(report)
+    job = store.claim()
+
+    def fail(*args):
+        response = requests.Response()
+        response.status_code = 429
+        raise requests.HTTPError("sensitive-token", response=response)
+
+    monkeypatch.setattr(render, "render", fail)
+    process_job(store, job, "https://yure.fyi", tmp_path, None)
+    result = state(store, job["id"])
+    assert result["state"] == "pending"
+    assert "job_retry event_id=20261226164428 job_id=1 stage=capture" in caplog.text
+    assert "error_type=HTTPError" in caplog.text
+    assert "http_status=429" in caplog.text
+    assert "sensitive-token" not in caplog.text
+    assert "sensitive-token" not in result["error"]
+    assert "http_status=429" in result["error"]
+
+
+def test_retry_logs_safe_reason_for_stale_yure_data(tmp_path, report, monkeypatch, caplog):
+    from shaking_poster import render
+
+    store = Store(tmp_path / "jobs.db")
+    store.enqueue(report)
+    job = store.claim()
+
+    def fail(*args):
+        raise ValueError("Yure has not caught up with this report")
+
+    monkeypatch.setattr(render, "render", fail)
+    process_job(store, job, "https://yure.fyi", tmp_path, None)
+    assert "reason=yure_report_stale" in caplog.text
+    assert "reason=yure_report_stale" in state(store, job["id"])["error"]
+
+
+def test_recovery_logs_interrupted_and_existing_uncertain_work(tmp_path, report, caplog):
+    caplog.set_level(logging.INFO, logger="shaking_poster")
+    store = Store(tmp_path / "jobs.db")
+    store.enqueue(report)
+    job = store.claim()
+    store.mark_posting(job, "snapshot", "https://yure.fyi/20261226164428")
+    store.recover()
+    assert "interrupted_posts=1 interrupted_replies=0 uncertain_jobs=1" in caplog.text
+    caplog.clear()
+    store.recover()
+    assert "interrupted_posts=0 interrupted_replies=0 uncertain_jobs=1" in caplog.text
+    assert any(record.levelno == logging.WARNING for record in caplog.records)
+
+
 @pytest.mark.parametrize("database_ready", [True, False])
 def test_health_and_database_readiness(tmp_path, monkeypatch, database_ready):
     store = Store(tmp_path / "jobs.db")
@@ -163,7 +242,9 @@ def test_health_and_database_readiness(tmp_path, monkeypatch, database_ready):
         server.server_close()
 
 
-def test_uncertain_post_is_not_retried_and_can_be_resolved(tmp_path, report, snapshot, monkeypatch):
+def test_uncertain_post_is_not_retried_and_can_be_resolved(
+    tmp_path, report, snapshot, monkeypatch, caplog
+):
     from shaking_poster import render
 
     store = Store(tmp_path / "jobs.db")
@@ -176,10 +257,13 @@ def test_uncertain_post_is_not_retried_and_can_be_resolved(tmp_path, report, sna
             return "media"
 
         def post(self, text, media):
-            raise TimeoutError("response lost")
+            raise TimeoutError("private post failure")
 
     process_job(store, job, "https://yure.fyi", tmp_path, Client())
     assert state(store, job["id"])["state"] == "uncertain"
+    assert "post_uncertain event_id=20261226164428 job_id=1 action=manual_resolution" in caplog.text
+    assert "private post failure" not in caplog.text
+    assert "private post failure" not in state(store, job["id"])["error"]
     assert store.claim() is None
     store.resolve(job["id"])
     assert store.claim()["id"] == job["id"]
@@ -269,7 +353,7 @@ def test_link_reply_targets_parent_and_survives_restart(tmp_path, report, snapsh
     assert store.claim_reply() is None
 
 
-def test_uncertain_reply_recovery_does_not_repeat_main_post(tmp_path, report):
+def test_uncertain_reply_recovery_does_not_repeat_main_post(tmp_path, report, caplog):
     store = Store(tmp_path / "jobs.db")
     store.enqueue(report)
     job = store.claim()
@@ -279,9 +363,13 @@ def test_uncertain_reply_recovery_does_not_repeat_main_post(tmp_path, report):
 
     class Client:
         def reply(self, text, post_id):
-            raise TimeoutError("response lost")
+            raise TimeoutError("private reply failure")
 
     process_reply(store, reply, Client())
+    assert (
+        "reply_uncertain event_id=20261226164428 job_id=1 action=manual_resolution" in caplog.text
+    )
+    assert "private reply failure" not in caplog.text
     assert store.claim_reply() is None
     assert state(store, job["id"])["state"] == "done"
     store.resolve_reply(job["id"])
@@ -365,9 +453,7 @@ def test_x_rejects_non_object_response(tmp_path, monkeypatch):
     client = XClient("client", "", "access", "refresh", tmp_path / "x_tokens.json")
     client.tokens["expires_at"] = 10000
     monkeypatch.setattr("shaking_poster.x_api.time.time", lambda: 1000)
-    monkeypatch.setattr(
-        client.session, "request", lambda *args, **kwargs: x_response(200, [])
-    )
+    monkeypatch.setattr(client.session, "request", lambda *args, **kwargs: x_response(200, []))
     with pytest.raises(ValueError, match="invalid response object"):
         client.post("text", "media")
 
@@ -375,9 +461,7 @@ def test_x_rejects_non_object_response(tmp_path, monkeypatch):
 @pytest.mark.parametrize("media_id", [None, ""])
 def test_x_rejects_invalid_upload_id(tmp_path, monkeypatch, media_id):
     client = XClient("client", "", "access", "refresh", tmp_path / "x_tokens.json")
-    monkeypatch.setattr(
-        client, "_request", lambda *args, **kwargs: {"data": {"id": media_id}}
-    )
+    monkeypatch.setattr(client, "_request", lambda *args, **kwargs: {"data": {"id": media_id}})
     with pytest.raises(ValueError, match="invalid media ID"):
         client.upload(b"GIF")
 
@@ -499,6 +583,21 @@ def test_oauth_failed_refresh_requires_reauthorization_even_after_restart(tmp_pa
     with pytest.raises(RuntimeError, match="interrupted"):
         XClient("client", "", "access", "refresh", path)
     assert len(calls) == 1
+
+
+def test_token_refresh_failure_is_logged_without_credentials(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="shaking_poster")
+    client = XClient("client", "secret-value", "access", "refresh", tmp_path / "x_tokens.json")
+
+    def fail(*args, **kwargs):
+        raise requests.Timeout("secret-value")
+
+    monkeypatch.setattr(client.session, "post", fail)
+    with pytest.raises(requests.Timeout):
+        client._refresh()
+    assert "x_token_refresh_started" in caplog.text
+    assert "x_token_refresh_failed action=check_refresh_state error_type=Timeout" in caplog.text
+    assert "secret-value" not in caplog.text
 
 
 def test_oauth_missing_media_scope_blocks_requests(tmp_path, monkeypatch):
