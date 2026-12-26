@@ -1,6 +1,6 @@
 # Yure event page contract
 
-The poster depends on this contract. Event routes are live, but the current deployment does not yet expose the map's event ID and snapshot capture markers. No LLM is required.
+The poster depends on this contract. No LLM is required.
 
 1. `GET /<jma_eid>` (for example `/20261226164428`) returns the Yure app and selects **exactly that** earthquake. Unknown IDs return a non-success status or an explicit error and must not present another event as selected. IDs are the 14-digit JMA `eid`, not database row IDs.
 2. Load the live receiver archive, not demo data. Show the selected event's own prefecture observations and enable motion, regardless of a browser's reduced-motion preference. The normal home page's appearance and behavior need not change.

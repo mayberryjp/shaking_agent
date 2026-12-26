@@ -1,10 +1,10 @@
 # Shaking poster
 
-A Dockerized HTTP receiver for [earthquake_mqtt_fetcher](https://github.com/mayberryjp/earthquake_mqtt_fetcher). It captures the selected [Yure](https://yure.fyi) map as an animated GIF, includes a summary and all observed prefecture intensities in the image, and can post it to X. The original post has no link; a separate reply contains the Yure event URL. No AI or LLM is needed.
+A Dockerized HTTP receiver for [earthquake_mqtt_fetcher](https://github.com/mayberryjp/earthquake_mqtt_fetcher). It captures the selected [Yure](https://yure.fyi) map as a map-only animated GIF and can post it to X with a short earthquake summary. The original post has no link; a separate reply contains the Yure event URL. No AI or LLM is needed.
 
 The reply is a second API write. [X's published pricing](https://docs.x.com/x-api/getting-started/pricing) lists separate rates for creating posts with and without URLs; it does not explicitly clarify this reply combination. Do not assume a reply reduces costs: check your Developer Console and set a spending limit.
 
-**Prerequisite:** Yure's event URLs are live, but the capture markers described in [YURE_INTEGRATION_SPEC.md](YURE_INTEGRATION_SPEC.md) must still be deployed. Until then, jobs remain queued and retry; they are not posted.
+**Prerequisite:** The Yure event page must expose the capture markers described in [YURE_INTEGRATION_SPEC.md](YURE_INTEGRATION_SPEC.md). If they are absent or inconsistent, jobs remain queued and retry; they are not posted.
 
 ## Setup
 
@@ -99,7 +99,7 @@ Scope adaptations: this app retains its existing package layout, standard-librar
 
 ## Updates and recovery
 
-Every materially changed report queues work. Duplicate deliveries are ignored; pending updates for the same event are coalesced, and identical Yure snapshots are not posted again. The GIF and text use the same Yure snapshot; all prefectures appear in the GIF. Source data discards the lower/upper suffix for JMA 5 and 6, so these are labeled only `5` and `6`. This is not an early-warning or safety service.
+Every materially changed report queues work. Duplicate deliveries are ignored; pending updates for the same event are coalesced, and identical Yure snapshots are not posted again. The GIF and text use the same verified Yure snapshot; the GIF contains the map without a separate summary panel or prefecture/intensity list. Source data discards the lower/upper suffix for JMA 5 and 6, so the post notes that those levels are approximate. This is not an early-warning or safety service.
 
 Yure can lag the sender. A mismatch, a missing event page, media-upload failure, or rendering failure is logged and retried every minute. A later report may supersede a pending one, so this is not an archive of every revision.
 

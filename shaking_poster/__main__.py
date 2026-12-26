@@ -43,10 +43,15 @@ def post_text(event: dict[str, Any], observed: dict[str, int]) -> str:
         location = "Unknown location"
     magnitude = event.get("magnitude")
     maximum = LABELS.get(max(observed.values(), default=0), "unknown")
+    note = (
+        " JMA 5/6 levels are approximate."
+        if any(intensity in (5, 7) for intensity in observed.values())
+        else ""
+    )
     return (
         f"Earthquake: {location}\nMagnitude {magnitude if magnitude is not None else 'unknown'} "
         f"| Max JMA intensity {maximum}\n"
-        "Affected prefectures and intensities in the animation."
+        f"Animated shaking map.{note}"
     )
 
 

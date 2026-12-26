@@ -389,6 +389,21 @@ def test_main_post_does_not_leak_a_link_from_location(snapshot):
     assert "example.com" not in post_text(snapshot["event"], {"Niigata": 1})
 
 
+def test_post_describes_map_and_notes_approximate_intensities(snapshot):
+    text = post_text(snapshot["event"], {"Niigata": 1, "Tokyo": 5})
+    assert "Animated shaking map." in text
+    assert "JMA 5/6 levels are approximate." in text
+    assert "approximate" not in post_text(snapshot["event"], {"Niigata": 1})
+
+
+def test_gif_rejects_frame_size_changes():
+    from shaking_poster.render import create_gif
+
+    frames = [Image.new("RGB", (20, 20)), Image.new("RGB", (21, 20))]
+    with pytest.raises(ValueError, match="dimensions changed"):
+        create_gif(frames)
+
+
 def test_existing_database_does_not_retroactively_reply(tmp_path, report):
     path = tmp_path / "jobs.db"
     store = Store(path)
@@ -664,9 +679,12 @@ def test_capture_real_animated_page(tmp_path, report, snapshot):
     .map-stage {{ width: 620px; height: 550px; background: white }}
     svg {{ width: 620px; height: 550px }}
     .shaking {{ animation: shake .33s infinite alternate; fill: red }}
+    .map-zoom, .cookie-banner {{ position: fixed; inset: 0; background: magenta; z-index: 9999 }}
     @keyframes shake {{ from {{ transform: translateX(0px) }} to {{ transform: translateX(15px) }} }}
     </style><div class='map-stage is-previewing' data-event-id='{snapshot["event"]["id"]}'
-      data-event-snapshot='{snapshot_json}'><svg>{paths}</svg></div>""".encode()
+      data-event-snapshot='{snapshot_json}'><svg>{paths}</svg>
+      <div class='map-zoom'>Map controls</div></div>
+      <div class='cookie-banner'>Analytics cookies</div>""".encode()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -693,8 +711,9 @@ def test_capture_real_animated_page(tmp_path, report, snapshot):
         assert state(store, job["id"])["state"] == "previewed"
         gif = (tmp_path / f"{job['eid']}-{job['id']}.gif").read_bytes()
         image = Image.open(io.BytesIO(gif))
-        assert image.size == (1100, 700)
+        assert image.size == (620, 550)
         assert image.n_frames > 1
+        assert image.convert("RGB").getpixel((300, 300)) != (255, 0, 255)
         assert len(gif) < 15_000_000
     finally:
         server.shutdown()
