@@ -89,6 +89,9 @@ class XClient:
         self.client_id = client_id
         self.client_secret = client_secret
         self.token_path = Path(token_path)
+        # In-memory posting health, reported by GET /status.
+        self.last_error: str | None = None
+        self.last_post_at: float | None = None
         self.tokens: dict[str, Any] = {
             "client_id": client_id,
             "access_token": access_token,
@@ -156,6 +159,13 @@ class XClient:
         self.tokens = tokens
 
     def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return self._send(method, path, **kwargs)
+        except Exception as exc:
+            self.last_error = describe_error(exc)
+            raise
+
+    def _send(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         if self.tokens["refresh_pending"]:
             raise RuntimeError(
                 "X token refresh needs manual recovery; reauthorize and replace the token file"
@@ -233,7 +243,7 @@ class XClient:
         result = self._request(
             "POST", "/2/tweets", json={"text": text, "media": {"media_ids": [media_id]}}
         )
-        return self._post_id(result)
+        return self._posted(result)
 
     def reply(self, text: str, post_id: str) -> str:
         result = self._request(
@@ -244,11 +254,13 @@ class XClient:
                 "reply": {"in_reply_to_tweet_id": post_id},
             },
         )
-        return self._post_id(result)
+        return self._posted(result)
 
-    @staticmethod
-    def _post_id(result: dict[str, Any]) -> str:
+    def _posted(self, result: dict[str, Any]) -> str:
         post_id = result["data"]["id"]
         if not isinstance(post_id, str) or not post_id:
             raise ValueError("X returned an invalid post ID")
+        # Only a completed post clears an error; earlier upload calls can succeed and then fail.
+        self.last_error = None
+        self.last_post_at = time.time()
         return post_id

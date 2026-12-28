@@ -248,6 +248,61 @@ def test_health_and_database_readiness(tmp_path, monkeypatch, database_ready):
         server.server_close()
 
 
+def test_status_reports_failing_posting_until_a_post_succeeds(tmp_path, report, monkeypatch):
+    store = Store(tmp_path / "jobs.db")
+    store.enqueue(report)
+    client = XClient("client", "", "access", "refresh", tmp_path / "x_tokens.json")
+    client.tokens["expires_at"] = 10**12
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(store, client))
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/status"
+        assert requests.get(url, timeout=5).json() == {
+            "posting": "ok",
+            "last_error": None,
+            "last_post_at": None,
+            "jobs": {"pending": 1},
+            "replies": {},
+        }
+
+        client.tokens["refresh_pending"] = True
+        with pytest.raises(RuntimeError):
+            client.upload(b"GIF")
+        failing = requests.get(url, timeout=5)
+        assert failing.status_code == 503
+        assert failing.json()["posting"] == "failing"
+        assert "reason=x_reauthorization_required" in failing.json()["last_error"]
+
+        client.tokens["refresh_pending"] = False
+        monkeypatch.setattr(
+            client.session, "request", lambda *a, **k: x_response(201, {"data": {"id": "1"}})
+        )
+        client.post("text", "media")
+        recovered = requests.get(url, timeout=5)
+        assert recovered.status_code == 200
+        assert recovered.json()["last_error"] is None
+        assert recovered.json()["last_post_at"]
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def test_status_reports_disabled_posting(tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Store(tmp_path / "jobs.db")))
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        result = requests.get(f"http://127.0.0.1:{server.server_port}/status", timeout=5)
+        assert result.status_code == 503
+        assert result.json()["posting"] == "disabled"
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
 def test_uncertain_post_is_not_retried_and_can_be_resolved(
     tmp_path, report, snapshot, monkeypatch, caplog
 ):

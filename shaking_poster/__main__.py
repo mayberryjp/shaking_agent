@@ -6,7 +6,7 @@ import re
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -241,13 +241,28 @@ def worker(store: Store, base: str, data_dir: Path, client: XClient | None) -> N
                 log.error("queue_recovery_failed %s", describe_error(recovery_error))
 
 
-def make_handler(store: Store) -> type[BaseHTTPRequestHandler]:
+def posting_status(client: XClient | None) -> dict[str, str | None]:
+    if client is None:
+        return {"posting": "disabled", "last_error": None, "last_post_at": None}
+    posted = client.last_post_at
+    return {
+        "posting": "failing" if client.last_error else "ok",
+        "last_error": client.last_error,
+        "last_post_at": (
+            datetime.fromtimestamp(posted, UTC).isoformat(timespec="seconds")
+            if posted is not None
+            else None
+        ),
+    }
+
+
+def make_handler(store: Store, client: XClient | None = None) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def setup(self) -> None:
             super().setup()
             self.connection.settimeout(10)
 
-        def respond(self, status: int, message: str | dict[str, str]) -> None:
+        def respond(self, status: int, message: str | dict[str, Any]) -> None:
             payload = {"message": message} if isinstance(message, str) else message
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status)
@@ -276,6 +291,16 @@ def make_handler(store: Store) -> type[BaseHTTPRequestHandler]:
                     )
                     return
                 self.respond(200, {"status": "ok"})
+                return
+            if self.path == "/status":
+                try:
+                    counts = store.state_counts()
+                except sqlite3.Error as exc:
+                    log.error("status_failed %s", describe_error(exc))
+                    self.respond(503, "Queue database unavailable")
+                    return
+                status = posting_status(client)
+                self.respond(200 if status["posting"] == "ok" else 503, {**status, **counts})
                 return
             self.respond(404, "Unknown endpoint")
 
@@ -309,11 +334,11 @@ def make_handler(store: Store) -> type[BaseHTTPRequestHandler]:
         def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
             path = getattr(self, "path", "")
             command = getattr(self, "command", "")
-            route = path if path in ("/health", "/ready", "/earthquakes") else "other"
+            routes = ("/health", "/ready", "/status", "/earthquakes")
+            route = path if path in routes else "other"
             method = command if command in ("GET", "POST") else "other"
-            level = (
-                logging.DEBUG if route in ("/health", "/ready") and code == 200 else logging.INFO
-            )
+            probes = ("/health", "/ready", "/status")
+            level = logging.DEBUG if route in probes and code == 200 else logging.INFO
             status = code if isinstance(code, int) and 100 <= code <= 599 else "unknown"
             log.log(level, "http_request method=%s route=%s status=%s", method, route, status)
 
@@ -392,7 +417,7 @@ def main() -> None:
         )
     port = int(os.getenv("PORT", "8081"))
     # Container peers require this bind; Compose publishes only to host loopback.
-    server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(store))  # nosec B104
+    server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(store, client))  # nosec B104
     threading.Thread(target=worker, args=(store, base, data_dir, client), daemon=True).start()
     log.warning("Receiver has no authentication; expose it only on a trusted private network")
     log.info(

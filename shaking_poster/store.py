@@ -78,6 +78,13 @@ class Store:
         db.row_factory = sqlite3.Row
         return db
 
+    def state_counts(self) -> dict[str, dict[str, int]]:
+        with self.connect() as db:
+            return {
+                "jobs": dict(db.execute("SELECT state, COUNT(*) FROM jobs GROUP BY state")),
+                "replies": dict(db.execute("SELECT state, COUNT(*) FROM replies GROUP BY state")),
+            }
+
     def enqueue(self, report: dict[str, Any]) -> bool:
         eid = validate_report(report)
         signature = report_signature(report)
